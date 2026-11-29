@@ -1688,6 +1688,18 @@ fn compute_vbr_target(
     target.min(2 * base_target)
 }
 
+/// Fold a stereo spectrum to its mid channel in place when only one channel
+/// is coded (libopus `compute_mdcts`, `CC==2 && C==1`). `n` is one channel's
+/// length; the result occupies the first `n` bins.
+fn downmix_spectrum(freq: &mut [f32], n: usize, input_channels: usize, coded_channels: usize) {
+    if input_channels == 2 && coded_channels == 1 {
+        let (mid, side) = freq.split_at_mut(n);
+        for (m, &s) in mid.iter_mut().zip(&side[..n]) {
+            *m = 0.5 * *m + 0.5 * s;
+        }
+    }
+}
+
 /// Fix up the spectrum of a zero-stuffed input (`upsample > 1`).
 ///
 /// Inserting zeros to reach 48 kHz keeps the baseband shape but leaves it at
@@ -1719,7 +1731,11 @@ fn scale_spectrum_for_upsample(
 
 pub struct CeltEncoder {
     mode: &'static CeltMode,
+    /// Input channels, which every piece of state is sized for (libopus `CC`).
     channels: usize,
+    /// Channels coded in the bitstream (libopus `C`): 1 when a stereo input is
+    /// coded as its mono downmix. See [`CeltEncoder::set_stream_channels`].
+    stream_channels: usize,
     /// 48 kHz output samples per input sample: 1 at 48 kHz, 2 at 24, 3 at 16,
     /// 4 at 12, 6 at 8. CELT only has the 48 kHz mode, so a lower API rate is
     /// coded by zero-stuffing the input up to 48 kHz and never coding the bands
@@ -2142,6 +2158,7 @@ impl CeltEncoder {
         Self {
             mode,
             channels,
+            stream_channels: channels,
             complexity: 9,
             syn_mem: vec![0.0; syn_mem_size],
             old_band_e: vec![0.0; nb_x_ch],
@@ -2205,6 +2222,14 @@ impl CeltEncoder {
         self.upsample = upsample.max(1);
     }
 
+    /// Channels to code in the next frame: 1 codes a stereo input as its
+    /// downmix (libopus `CELT_SET_CHANNELS`). The input stays stereo and the
+    /// state stays sized for it, so the image comes back intact when stereo
+    /// coding resumes, as it does in the decoder.
+    pub fn set_stream_channels(&mut self, stream_channels: usize) {
+        self.stream_channels = stream_channels.clamp(1, self.channels);
+    }
+
     pub fn encode_with_budget(
         &mut self,
         pcm: &[f32],
@@ -2228,7 +2253,11 @@ impl CeltEncoder {
     ) {
         debug_assert!(end_band > start_band && end_band <= self.mode.nb_ebands);
         let mode = self.mode;
-        let channels = self.channels;
+        // `cc` channels come in and are filtered, analysed and transformed;
+        // `channels` are coded. They differ only when a stereo input is coded
+        // as mono, and the two meet at the downmix after the MDCT.
+        let cc = self.channels;
+        let channels = self.stream_channels;
         let nb_ebands = mode.nb_ebands;
 
         // ---- Digital-silence detection (celt_encoder.c) ----
@@ -2243,9 +2272,9 @@ impl CeltEncoder {
         let frame_size = frame_size * upsample;
         let silence = {
             let ovl = (mode.overlap / upsample).min(in_len);
-            let head = (in_len - ovl) * channels;
+            let head = (in_len - ovl) * cc;
             let maxabs = |s: &[f32]| s.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            let n = (in_len * channels).min(pcm.len());
+            let n = (in_len * cc).min(pcm.len());
             let head_max = maxabs(&pcm[..head.min(n)]);
             let tail_max = maxabs(&pcm[head.min(n)..n]);
             let sample_max = self.overlap_max.max(head_max).max(tail_max);
@@ -2291,8 +2320,21 @@ impl CeltEncoder {
             rc.shrink(nb_compressed_bytes as u32);
         }
 
+        // A mono frame predicts its energies from the louder of the two
+        // channels' previous ones, as the decoder does (celt_decoder.c). libopus's
+        // encoder predicts from the left alone, so on the first mono frame after
+        // stereo its coarse energy is decoded against a different base than it
+        // was coded against. After one mono frame the two are equal and this is
+        // a no-op.
+        if channels < cc {
+            let (first, second) = self.old_band_e.split_at_mut(nb_ebands);
+            for (a, &b) in first.iter_mut().zip(&second[..nb_ebands]) {
+                *a = a.max(b);
+            }
+        }
+
         let syn_mem_size = 2048 + overlap;
-        for c in 0..channels {
+        for c in 0..cc {
             let channel_offset = c * syn_mem_size;
 
             self.syn_mem.copy_within(
@@ -2319,8 +2361,8 @@ impl CeltEncoder {
         }
 
         let buf_stride = frame_size + overlap;
-        let in_buf = &mut self.w_in_buf[..buf_stride * channels];
-        for c in 0..channels {
+        let in_buf = &mut self.w_in_buf[..buf_stride * cc];
+        for c in 0..cc {
             let channel_offset = c * syn_mem_size;
             let in_buf_offset = c * buf_stride;
 
@@ -2353,7 +2395,7 @@ impl CeltEncoder {
                 self.prefilter_tapset,
                 prefilter_tapset,
                 mode.window,
-                channels,
+                cc,
                 frame_size,
                 overlap,
                 &mut self.w_prefilter_pre,
@@ -2371,7 +2413,7 @@ impl CeltEncoder {
         // copies it to/from in[]. Here we emulate that by updating syn_mem with
         // the last overlap samples of in_buf (which were prefiltered in place).
         let syn_mem_size = 2048 + overlap;
-        for c in 0..channels {
+        for c in 0..cc {
             let channel_offset = c * syn_mem_size;
             let in_buf_offset = c * buf_stride;
             self.syn_mem[channel_offset + syn_mem_size - overlap..channel_offset + syn_mem_size]
@@ -2393,7 +2435,7 @@ impl CeltEncoder {
             transient_analysis(
                 in_buf,
                 buf_stride,
-                channels,
+                cc,
                 &mut tf_estimate,
                 &mut tf_chan,
                 allow_weak_transients,
@@ -2407,7 +2449,7 @@ impl CeltEncoder {
             false
         };
 
-        let freq = &mut self.w_freq[..frame_size * channels];
+        let freq = &mut self.w_freq[..frame_size * cc];
         // The first MDCT pass is always LONG blocks: for non-transients it is
         // the coding transform; for transients it feeds bandLogE2 (the
         // pre-transient spectrum dynalloc smooths against, celt_encoder.c
@@ -2415,7 +2457,7 @@ impl CeltEncoder {
         let (shift, b) = (mode.max_lm - lm, 1);
         let n = frame_size / b;
 
-        for c in 0..channels {
+        for c in 0..cc {
             let c_buf_offset = c * buf_stride;
 
             for i in 0..b {
@@ -2430,6 +2472,12 @@ impl CeltEncoder {
             }
         }
 
+        downmix_spectrum(freq, frame_size, cc, channels);
+        if channels < cc {
+            // The transient channel indexes the coded spectrum, which is now
+            // the downmix alone.
+            tf_chan = 0;
+        }
         scale_spectrum_for_upsample(freq, frame_size, channels, upsample);
 
         let band_e = &mut self.w_band_e[..nb_ebands * channels];
@@ -2537,7 +2585,7 @@ impl CeltEncoder {
         if short_blocks {
             let b = 1 << lm;
             let n = frame_size / b;
-            for c in 0..channels {
+            for c in 0..cc {
                 let c_offset = c * buf_stride;
                 for i in 0..b {
                     mode.mdct.forward(
@@ -2551,6 +2599,7 @@ impl CeltEncoder {
                 }
             }
 
+            downmix_spectrum(freq, frame_size, cc, channels);
             scale_spectrum_for_upsample(freq, frame_size, channels, upsample);
             compute_band_energies(mode, freq, band_e, end_band, channels, lm);
             normalise_bands(
@@ -3059,11 +3108,17 @@ impl CeltEncoder {
         if silence {
             self.old_band_e[..channels * nb_ebands].fill(-28.0);
         }
+        // A mono frame of a stereo input leaves both channels' energies at the
+        // downmix's, as the decoder does, so a return to stereo predicts each
+        // channel from the same base on both sides.
+        if channels < cc {
+            self.old_band_e.copy_within(0..nb_ebands, nb_ebands);
+        }
 
         if !is_transient {
             self.old_band_e2.copy_from_slice(&self.old_band_e);
         } else {
-            for i in 0..channels * nb_ebands {
+            for i in 0..cc * nb_ebands {
                 self.old_band_e2[i] = self.old_band_e2[i].min(self.old_band_e[i]);
             }
         }
@@ -3072,7 +3127,7 @@ impl CeltEncoder {
         // coarse-energy state outside [start, end) and floor the log history —
         // the decoder does the same every frame, and a later frame with a wider
         // end must predict those bands from the SAME (zeroed) base.
-        for c in 0..channels {
+        for c in 0..cc {
             for i in 0..start_band {
                 self.old_band_e[c * nb_ebands + i] = 0.0;
                 self.old_band_e2[c * nb_ebands + i] = -28.0;
@@ -4752,6 +4807,55 @@ mod tests {
             );
         }
         assert!(silent_frames > 0, "no frame was coded as silence");
+    }
+
+    /// A stereo input switching between stereo and mono coding must keep the
+    /// encoder's band energies in step with the decoder's on every frame: at
+    /// the switch to mono both predict from the louder channel, and at the
+    /// switch back both start each channel from the mono energies.
+    #[test]
+    fn encoder_energy_state_tracks_decoder_across_channel_switches() {
+        let mode = modes::default_mode();
+        let nb_ebands = mode.nb_ebands;
+        let frame_size = 960;
+        let mut enc = CeltEncoder::new(mode, 2);
+        // Below 4 the coarse energy is coded inter unless the decoder has gone
+        // too long without an intra frame, so every switch exercises the
+        // prediction base rather than an intra frame that ignores it.
+        enc.complexity = 3;
+        enc.vbr_bitrate = Some(64_000);
+        let mut dec = CeltDecoder::new(mode, 2);
+
+        // The right channel louder, so the louder-channel rule matters.
+        let mut pcm = vec![0.0f32; frame_size * 2];
+        for (idx, stream_channels) in [2, 2, 2, 1, 1, 2, 2, 1, 2, 2].into_iter().enumerate() {
+            for i in 0..frame_size {
+                let t = (idx * frame_size + i) as f32 / 48_000.0;
+                pcm[i] = 0.2 * (2.0 * std::f32::consts::PI * 300.0 * t).sin();
+                pcm[frame_size + i] = 0.3 * (2.0 * std::f32::consts::PI * 2_500.0 * t).sin();
+            }
+            enc.set_stream_channels(stream_channels);
+            dec.set_stream_channels(stream_channels);
+            let mut rc = RangeCoder::new_encoder(1275);
+            enc.encode_with_budget(&pcm, frame_size, &mut rc, 0, nb_ebands, 1275 * 8);
+            rc.done();
+            let len = rc.storage as usize;
+            let mut rd = RangeCoder::new_decoder(&rc.buf[..len]);
+            let mut out = vec![0.0f32; frame_size * 2];
+            dec.decode_from_range_coder_with_band_range(
+                &mut rd,
+                (len * 8) as i32,
+                frame_size,
+                &mut out,
+                0,
+                nb_ebands,
+            );
+            assert_eq!(
+                enc.old_band_e[..2 * nb_ebands],
+                dec.old_band_e[..2 * nb_ebands],
+                "frame {idx} ({stream_channels} channel(s)): energy state differs"
+            );
+        }
     }
 
     /// A silent VBR frame from a fresh coder is the 2 bytes libopus sends:
