@@ -2895,6 +2895,13 @@ impl CeltEncoder {
         // itself stays live: quant_all_bands() above uses it, and it does affect
         // the bitstream.
 
+        // celt_encoder.c, end of celt_encode_with_ec: a silent frame floors the
+        // coarse-energy state, as the decoder does. Without it the next frame's
+        // INTER prediction starts from a different base on each side.
+        if silence {
+            self.old_band_e[..channels * nb_ebands].fill(-28.0);
+        }
+
         if !is_transient {
             self.old_band_e2.copy_from_slice(&self.old_band_e);
         } else {
@@ -2917,8 +2924,6 @@ impl CeltEncoder {
                 self.old_band_e2[c * nb_ebands + i] = -28.0;
             }
         }
-
-        rc.pad_to_bits(total_bits);
 
         if pf_on {
             self.prefilter_period = pitch_index;
@@ -4505,5 +4510,89 @@ mod tests {
                  [{summary}] — nothing here exercised the kernels behind `{want}`"
             );
         }
+    }
+
+    /// The encoder's band-energy state must track the decoder's frame for
+    /// frame, or an INTER-coded frame is predicted from a different base on
+    /// each side. They used to part in two ways:
+    ///
+    /// - A silent frame: the decoder floors `old_band_e` to -28
+    ///   (celt_decoder.c) and the encoder did not, so the first burst after a
+    ///   silence could decode up to ~20 dB too quiet.
+    /// - A frame that left bits unused: the encoder padded the range coder
+    ///   with zero bytes while raw bits were still waiting to be flushed, so
+    ///   the decoder read zeros for the last fine-energy bits.
+    ///
+    /// This only sees raw bits that land in the energy state. Lost PVQ bits
+    /// leave it intact; `tests/bitstream_stability.rs` guards those.
+    #[test]
+    fn encoder_energy_state_tracks_decoder_across_silence() {
+        let mode = modes::default_mode();
+        let nb_ebands = mode.nb_ebands;
+        let (channels, frame_size) = (2usize, 960usize);
+        let mut enc = CeltEncoder::new(mode, channels);
+        enc.complexity = 9;
+        // 96 kb/s VBR at 20 ms, as the Opus layer computes it.
+        enc.vbr_rate = 96_000 * frame_size as i32 / (48_000 >> BITRES);
+        let mut dec = CeltDecoder::new(mode, channels);
+
+        // Bursts of low-passed noise separated by digital silence.
+        let mut rng = 7u32;
+        let mut noise = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0
+        };
+        let mut frames: Vec<bool> = Vec::new(); // true = burst frame
+        for burst in 0..6 {
+            frames.extend(std::iter::repeat_n(true, 3 + burst % 4));
+            frames.extend(std::iter::repeat_n(false, 2 + burst % 3));
+        }
+
+        let mut lp = [[0.0f32; 2]; 2];
+        let mut pcm = vec![0.0f32; frame_size * channels];
+        let mut out = vec![0.0f32; frame_size * channels];
+        let mut silent_frames = 0;
+        for (idx, &active) in frames.iter().enumerate() {
+            for c in 0..channels {
+                for i in 0..frame_size {
+                    pcm[c * frame_size + i] = if active {
+                        lp[c][0] = 0.98 * lp[c][0] + 0.02 * noise();
+                        lp[c][1] = 0.98 * lp[c][1] + 0.02 * lp[c][0];
+                        lp[c][1] * 4.0
+                    } else {
+                        0.0
+                    };
+                }
+            }
+
+            let budget = 1275u32;
+            let mut rc = RangeCoder::new_encoder(budget);
+            enc.encode_with_budget(&pcm, frame_size, &mut rc, 0, nb_ebands, (budget * 8) as i32);
+            rc.done();
+            let len = rc.storage as usize;
+            let mut rd = RangeCoder::new_decoder(&rc.buf[..len]);
+            dec.decode_from_range_coder_with_band_range(
+                &mut rd,
+                (len * 8) as i32,
+                frame_size,
+                &mut out,
+                0,
+                nb_ebands,
+            );
+
+            let n = channels * nb_ebands;
+            // A silent input frame is coded as silence only once the previous
+            // frame's overlap tail is silent too.
+            let coded_silent = dec.old_band_e[..n].iter().all(|&e| e == -28.0);
+            silent_frames += usize::from(coded_silent);
+            assert_eq!(
+                enc.old_band_e[..n],
+                dec.old_band_e[..n],
+                "frame {idx} (input {}, coded {}): encoder and decoder energy state differ",
+                if active { "burst" } else { "silent" },
+                if coded_silent { "silent" } else { "non-silent" }
+            );
+        }
+        assert!(silent_frames > 0, "no frame was coded as silence");
     }
 }

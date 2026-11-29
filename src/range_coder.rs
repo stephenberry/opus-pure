@@ -220,41 +220,6 @@ impl<'a> RangeCoder<'a> {
         self.nbits_total += bits as i32;
     }
 
-    pub fn pad_to_bits(&mut self, target_bits: i32) {
-        let remaining = target_bits - self.nbits_total;
-        if remaining <= 0 {
-            return;
-        }
-        let mut remaining = remaining as u32;
-
-        let partial =
-            (EC_SYM_BITS - (self.nend_bits as u32 & (EC_SYM_BITS - 1))) & (EC_SYM_BITS - 1);
-        if partial > 0 && remaining >= partial {
-            self.enc_bits(0, partial.min(remaining));
-            remaining -= partial.min(remaining);
-        }
-
-        let full_bytes = remaining / EC_SYM_BITS;
-        if full_bytes > 0 {
-            let available = self.storage - self.offs - self.end_offs;
-            let write_count = full_bytes.min(available);
-            if write_count > 0 {
-                let start = (self.storage - self.end_offs - write_count) as usize;
-                self.buf.to_mut()[start..start + write_count as usize].fill(0);
-                self.end_offs += write_count;
-            }
-            if write_count < full_bytes {
-                self.error = 1;
-            }
-            self.nbits_total += (full_bytes * EC_SYM_BITS) as i32;
-            remaining -= full_bytes * EC_SYM_BITS;
-        }
-
-        if remaining > 0 {
-            self.enc_bits(0, remaining);
-        }
-    }
-
     pub fn dec_bits(&mut self, bits: u32) -> u32 {
         if bits == 0 {
             return 0;
