@@ -1165,6 +1165,10 @@ impl OpusEncoder {
                 OpusMode::SilkOnly
             }
         };
+        // Frames under 10 ms are CELT whatever the rate, and libopus settles
+        // that before choosing a bandwidth: the bandwidth caps that only SILK
+        // needs must not reach them.
+        mode = coerce_mode_for_packet_rate(mode, packet_rate);
 
         // ---- Automatic rate-dependent bandwidth selection (opus_encoder.c:1456) ----
         // Walk down from FB; stop at the first bandwidth whose hysteresis-adjusted

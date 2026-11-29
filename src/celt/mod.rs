@@ -9,8 +9,8 @@ pub(crate) mod quant_bands;
 pub(crate) mod rate;
 
 use crate::celt::bands::{
-    SPREAD_NONE, SPREAD_NORMAL, compute_band_energies, denormalise_bands, haar1, log2amp,
-    normalise_bands, quant_all_bands, spreading_decision,
+    SPREAD_AGGRESSIVE, SPREAD_NONE, SPREAD_NORMAL, compute_band_energies, denormalise_bands, haar1,
+    log2amp, normalise_bands, quant_all_bands, spreading_decision,
 };
 use crate::celt::modes::{CeltMode, SPREAD_ICDF, TAPSET_ICDF, TF_SELECT_TABLE, TRIM_ICDF};
 use crate::celt::quant_bands::{
@@ -1547,10 +1547,16 @@ pub(crate) fn bitrate_to_bits(bitrate: i32, fs: i32, frame_size: i32) -> i32 {
 /// any analysis runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FrameRate {
+    /// The whole packet's size in bytes, SILK's part included, after the
+    /// constrained-VBR cap.
+    nb_compressed_bytes: i32,
+    /// What is left of `nb_compressed_bytes` for CELT. The prefilter, the
+    /// coarse energy and the spreading decision size themselves from it.
+    nb_available_bytes: i32,
     /// The VBR target in eighth-bits, or 0 under CBR.
     vbr_rate: i32,
-    /// What the analysis decisions (tf, spreading, dynalloc) take as the
-    /// frame's size: the target under VBR, else the bytes SILK left.
+    /// What the tf, dynalloc and weak-transient decisions take as the frame's
+    /// size: the target under VBR, else the bytes SILK left.
     effective_bytes: i32,
     /// The rate the intensity-stereo decision keys off: the packet's own rate,
     /// capped by the target when there is one, less an allowance for the
@@ -1560,18 +1566,22 @@ struct FrameRate {
 }
 
 impl FrameRate {
-    /// `nb_compressed_bytes` is the whole packet's budget, `nb_filled_bytes`
-    /// what SILK already coded into it (0 outside hybrid), `vbr_bitrate` the
-    /// target (`None` for CBR), and `frame_size` counts 48 kHz samples.
+    /// `nb_compressed_bytes` is the whole packet's budget, `tell` the bits
+    /// already in the range coder (1 when CELT owns a fresh one, more after
+    /// SILK in hybrid), `vbr_bitrate` the target (`None` for CBR),
+    /// `cvbr_reservoir` the reservoir when VBR is constrained (`None` when it
+    /// is not), and `frame_size` counts 48 kHz samples.
     fn new(
         nb_compressed_bytes: i32,
-        nb_filled_bytes: i32,
+        tell: i32,
         vbr_bitrate: Option<i32>,
+        cvbr_reservoir: Option<i32>,
         frame_size: usize,
         lm: usize,
         channels: usize,
     ) -> Self {
-        let nb_compressed_bytes = nb_compressed_bytes.min(1275);
+        let mut nb_compressed_bytes = nb_compressed_bytes.min(1275);
+        let nb_filled_bytes = (tell + 4) >> 3;
         let lm = lm as i32;
         let vbr_rate = vbr_bitrate.map_or(0, |b| {
             bitrate_to_bits(b, 48_000, frame_size as i32) << BITRES
@@ -1581,12 +1591,29 @@ impl FrameRate {
         } else {
             nb_compressed_bytes - nb_filled_bytes
         };
+        let mut nb_available_bytes = nb_compressed_bytes - nb_filled_bytes;
         let frame_overhead = (40 * channels as i32 + 20) * ((400 >> lm) - 50);
         let mut equiv_rate = ((nb_compressed_bytes * 8 * 50) << (3 - lm)) - frame_overhead;
         if let Some(bitrate) = vbr_bitrate {
             equiv_rate = equiv_rate.min(bitrate - frame_overhead);
         }
+        // Constrained VBR caps the frame before any analysis, at twice the
+        // target less what the reservoir has run over, so that every decision
+        // sized from the budget sees the bytes the frame can really spend. A
+        // fresh coder keeps 2 bytes; a hybrid one may be left none.
+        if let Some(reservoir) = cvbr_reservoir.filter(|_| vbr_rate > 0) {
+            let floor = if tell == 1 { 2 } else { 0 };
+            let max_allowed = floor
+                .max((2 * vbr_rate - reservoir) >> (BITRES + 3))
+                .min(nb_available_bytes);
+            if max_allowed < nb_available_bytes {
+                nb_compressed_bytes = nb_filled_bytes + max_allowed;
+                nb_available_bytes = max_allowed;
+            }
+        }
         FrameRate {
+            nb_compressed_bytes,
+            nb_available_bytes,
             vbr_rate,
             effective_bytes,
             equiv_rate,
@@ -2242,18 +2269,27 @@ impl CeltEncoder {
         }
 
         let channels_i = channels as i32;
+        let nb_filled_bytes = (rc.tell() + 4) >> 3;
+        let packet_bytes =
+            (explicit_total_bits.unwrap_or((rc.buf.len() * 8) as i32) >> 3).min(1275);
         let FrameRate {
+            mut nb_compressed_bytes,
+            mut nb_available_bytes,
             vbr_rate,
             mut effective_bytes,
             equiv_rate,
         } = FrameRate::new(
-            explicit_total_bits.unwrap_or((rc.buf.len() * 8) as i32) >> 3,
-            (rc.tell() + 4) >> 3,
+            packet_bytes,
+            rc.tell(),
             self.vbr_bitrate,
+            self.constrained_vbr.then_some(self.vbr_reservoir),
             frame_size,
             lm,
             channels,
         );
+        if nb_compressed_bytes < packet_bytes {
+            rc.shrink(nb_compressed_bytes as u32);
+        }
 
         let syn_mem_size = 2048 + overlap;
         for c in 0..channels {
@@ -2301,10 +2337,8 @@ impl CeltEncoder {
         // (History: default-off until 2026-07-09 — the octave signalling was one
         // low for every pitch_index >= 31, so decoders reconstructed a garbage
         // period; fixed, sine round-trip 7.6 -> 45.7 dB.)
-        let nb_available_bytes = (explicit_total_bits.unwrap_or((rc.buf.len() * 8) as i32) >> 3)
-            - ((rc.tell() + 4) >> 3);
         let pf_enabled =
-            start_band == 0 && self.complexity >= 5 && nb_available_bytes > 12 * channels as i32;
+            start_band == 0 && self.complexity >= 5 && nb_available_bytes > 12 * channels_i;
         // Capture the tapset used for THIS frame's comb (C's `prefilter_tapset`
         // local): spreading_decision mutates self.tapset_decision later in the
         // frame, and the value applied+signalled here — not the mutated one —
@@ -2355,7 +2389,7 @@ impl CeltEncoder {
         // small quantization offset). Signal type 2 is voiced.
         let allow_weak_transients =
             start_band != 0 && effective_bytes < 15 && self.silk_signal_type != 2;
-        let is_transient = if self.complexity >= 1 {
+        let mut is_transient = if self.complexity >= 1 {
             transient_analysis(
                 in_buf,
                 buf_stride,
@@ -2414,7 +2448,7 @@ impl CeltEncoder {
             (1 << lm) as usize,
         );
 
-        let mut total_bits = explicit_total_bits.unwrap_or_else(|| (rc.buf.len() * 8) as i32);
+        let mut total_bits = nb_compressed_bytes * 8;
         self.w_error[..nb_ebands * channels].fill(0.0);
         let error = &mut self.w_error[..nb_ebands * channels];
 
@@ -2445,11 +2479,11 @@ impl CeltEncoder {
             // CBR frames keep their full size (the packet length is fixed), so
             // the shrink is VBR-only, exactly as in the C.
             if vbr_rate > 0 {
-                let filled = (rc.tell() + 7) >> 3;
-                let nb_compressed = (total_bits >> 3).min(filled + 2).max(2);
-                rc.shrink(nb_compressed as u32);
-                total_bits = nb_compressed * 8;
-                effective_bytes = nb_compressed;
+                nb_compressed_bytes = nb_compressed_bytes.min(nb_filled_bytes + 2);
+                rc.shrink(nb_compressed_bytes as u32);
+                total_bits = nb_compressed_bytes * 8;
+                effective_bytes = nb_compressed_bytes;
+                nb_available_bytes = 2;
             }
             rc.nbits_total += total_bits - rc.tell();
         }
@@ -2473,12 +2507,18 @@ impl CeltEncoder {
             }
         }
 
+        // A transient the frame cannot signal (2.5 ms frames have no flag, and
+        // a spent budget no room for one) is not one: every later decision
+        // reads the flag as the decoder will. The anti-collapse history counts
+        // such a frame as a transient, as libopus does.
         let mut short_blocks = false;
+        let mut transient_got_disabled = false;
         if lm > 0 && rc.tell() + 3 <= total_bits {
             rc.encode_bit_logp(is_transient, 3);
-            if is_transient {
-                short_blocks = true;
-            }
+            short_blocks = is_transient;
+        } else {
+            transient_got_disabled = true;
+            is_transient = false;
         }
 
         // bandLogE2: the long-MDCT logs + 0.5*LM when we re-MDCT short
@@ -2563,8 +2603,8 @@ impl CeltEncoder {
             rc,
             channels,
             lm,
-            (total_bits / 8) as usize,
-            is_transient || intra_ener,
+            nb_available_bytes as usize,
+            intra_ener,
             &mut self.delayed_intra,
             self.complexity >= 4,
             0,
@@ -2670,13 +2710,18 @@ impl CeltEncoder {
             self.intensity = self.intensity.clamp(start_band as i32, end_band as i32);
         }
 
-        if self.complexity == 0 {
-            self.spread_decision = SPREAD_NONE;
-            if rc.tell() + 4 <= total_bits {
-                rc.encode_icdf(self.spread_decision, &SPREAD_ICDF, 5);
-            }
-        } else if rc.tell() + 4 <= total_bits {
-            if is_transient || self.complexity < 3 || effective_bytes < 10 * channels_i {
+        if rc.tell() + 4 <= total_bits {
+            if self.complexity == 0 {
+                self.spread_decision = SPREAD_NONE;
+            } else if hybrid {
+                // The high band alone is mostly noise-like, so hybrid spreads
+                // hard unless the frame is a transient.
+                self.spread_decision = if short_blocks {
+                    SPREAD_NORMAL
+                } else {
+                    SPREAD_AGGRESSIVE
+                };
+            } else if short_blocks || self.complexity < 3 || nb_available_bytes < 10 * channels_i {
                 self.spread_decision = SPREAD_NORMAL;
             } else {
                 let update_hf = pf_on && !short_blocks;
@@ -2832,9 +2877,16 @@ impl CeltEncoder {
             let mut nb_available = (target + (1 << (BITRES + 2))) >> (BITRES + 3);
             nb_available = nb_available.max(min_allowed).min(cap_bytes);
 
-            // Reservoir/drift tracking (constrained VBR).
-            let delta = target - vbr_rate;
-            let target_q = nb_available << (BITRES + 3);
+            // Reservoir/drift tracking (constrained VBR). A silent frame
+            // counts as the 2 bytes it codes and leaves the drift alone, or a
+            // stretch of silence would drive the rate far up after it ends;
+            // the reservoir still refills.
+            let (delta, target_q) = if silence {
+                nb_available = 2;
+                (0, (2 * 8) << BITRES)
+            } else {
+                (target - vbr_rate, nb_available << (BITRES + 3))
+            };
             if self.vbr_count < 970 {
                 self.vbr_count += 1;
             }
@@ -2850,8 +2902,9 @@ impl CeltEncoder {
                     as i32;
                 self.vbr_offset = -self.vbr_drift;
                 if self.vbr_reservoir < 0 {
-                    let adjust = (-self.vbr_reservoir) / (8 << BITRES);
-                    nb_available += adjust;
+                    if !silence {
+                        nb_available += (-self.vbr_reservoir) / (8 << BITRES);
+                    }
                     self.vbr_reservoir = 0;
                 }
             }
@@ -3039,7 +3092,7 @@ impl CeltEncoder {
         }
         self.prefilter_tapset = prefilter_tapset;
 
-        if is_transient {
+        if is_transient || transient_got_disabled {
             self.consec_transient += 1;
         } else {
             self.consec_transient = 0;
@@ -4701,55 +4754,125 @@ mod tests {
         assert!(silent_frames > 0, "no frame was coded as silence");
     }
 
+    /// A silent VBR frame from a fresh coder is the 2 bytes libopus sends:
+    /// the silence flag and nothing else.
+    #[test]
+    fn silent_vbr_frame_is_two_bytes() {
+        let mode = modes::default_mode();
+        for (constrained, channels) in [(true, 1), (false, 2)] {
+            let mut enc = CeltEncoder::new(mode, channels);
+            enc.vbr_bitrate = Some(64_000);
+            enc.constrained_vbr = constrained;
+            let pcm = vec![0.0f32; 960 * channels];
+            for frame in 0..3 {
+                let mut rc = RangeCoder::new_encoder(1275);
+                enc.encode_with_budget(&pcm, 960, &mut rc, 0, mode.nb_ebands, 1275 * 8);
+                rc.done();
+                assert_eq!(rc.storage, 2, "frame {frame}, constrained {constrained}");
+            }
+        }
+    }
+
     /// The frame's rate terms, against `celt_encode_with_ec` worked by hand.
+    /// Every expected value is a constant so that a slip in the shared
+    /// arithmetic cannot cancel out.
     #[test]
     fn frame_rate_matches_celt_encode_with_ec() {
-        let rate = |packet, filled, target, frame_size, lm, channels| {
-            FrameRate::new(packet, filled, target, frame_size, lm, channels)
+        let rate = |packet, tell, target, reservoir, frame_size, lm, channels| {
+            FrameRate::new(packet, tell, target, reservoir, frame_size, lm, channels)
         };
-        // VBR, 20 ms: everything comes from the target. The buffer is the
-        // 1275-byte maximum, which used to stand in for both values.
-        let vbr_rate = (64_000 * 6 / (6 * 48_000 / 960)) << BITRES;
+        // Unconstrained VBR, 20 ms: 64 kb/s is 1280 bits, 10240 eighth-bits,
+        // 160 bytes. The 1275-byte buffer used to stand in for all of these.
         assert_eq!(
-            rate(1275, 0, Some(64_000), 960, 3, 1),
+            rate(1275, 1, Some(64_000), None, 960, 3, 1),
             FrameRate {
-                vbr_rate,
+                nb_compressed_bytes: 1275,
+                nb_available_bytes: 1275,
+                vbr_rate: 10_240,
                 effective_bytes: 160,
-                equiv_rate: 64_000
+                equiv_rate: 64_000,
             }
         );
-        // VBR, 10 ms stereo: equiv_rate loses the per-frame overhead,
-        // (40 * 2 + 20) * ((400 >> 2) - 50).
-        let vbr_rate = (64_000 * 6 / (6 * 48_000 / 480)) << BITRES;
+        // VBR, 10 ms stereo: 640 bits; equiv_rate loses the per-frame
+        // overhead, (40 * 2 + 20) * ((400 >> 2) - 50) = 5000.
+        let r = rate(1275, 1, Some(64_000), None, 480, 2, 2);
         assert_eq!(
-            rate(1275, 0, Some(64_000), 480, 2, 2),
-            FrameRate {
-                vbr_rate,
-                effective_bytes: 80,
-                equiv_rate: 64_000 - 5_000
-            }
+            (r.vbr_rate, r.effective_bytes, r.equiv_rate),
+            (5_120, 80, 59_000)
         );
-        // CBR, 2.5 ms mono: no target, so the packet sets both.
+        // A rate that does not divide evenly truncates: 63999 b/s over 2.5 ms
+        // is 159.9975 bits, so 159, and 19 whole bytes.
+        let r = rate(1275, 1, Some(63_999), None, 120, 0, 1);
         assert_eq!(
-            rate(40, 0, None, 120, 0, 1),
+            (r.vbr_rate, r.effective_bytes, r.equiv_rate),
+            (1_272, 19, 63_999 - 60 * 350)
+        );
+        // CBR, 2.5 ms mono: no target, so the packet sets everything.
+        assert_eq!(
+            rate(40, 1, None, None, 120, 0, 1),
             FrameRate {
+                nb_compressed_bytes: 40,
+                nb_available_bytes: 40,
                 vbr_rate: 0,
                 effective_bytes: 40,
-                equiv_rate: ((40 * 8 * 50) << 3) - 60 * (400 - 50),
+                equiv_rate: 128_000 - 21_000,
             }
         );
-        // CBR hybrid: the bytes SILK filled are not CELT's to spend, but the
-        // equivalent rate is the whole packet's.
+        // CBR hybrid: the 35 bytes SILK filled (280 bits) are not CELT's to
+        // spend, but the equivalent rate is the whole packet's.
         assert_eq!(
-            rate(60, 35, None, 960, 3, 2),
+            rate(60, 280, None, None, 960, 3, 2),
             FrameRate {
+                nb_compressed_bytes: 60,
+                nb_available_bytes: 25,
                 vbr_rate: 0,
                 effective_bytes: 25,
-                equiv_rate: 60 * 8 * 50
+                equiv_rate: 24_000,
+            }
+        );
+        // VBR hybrid: the high band's own 32 kb/s target, 640 bits.
+        assert_eq!(
+            rate(160, 280, Some(32_000), None, 960, 3, 2),
+            FrameRate {
+                nb_compressed_bytes: 160,
+                nb_available_bytes: 125,
+                vbr_rate: 5_120,
+                effective_bytes: 80,
+                equiv_rate: 32_000,
             }
         );
         // A packet larger than one frame can carry is capped first.
-        assert_eq!(rate(1500, 0, None, 960, 3, 1).equiv_rate, 1275 * 8 * 50);
+        assert_eq!(
+            rate(1500, 1, None, None, 960, 3, 1).equiv_rate,
+            1275 * 8 * 50
+        );
+
+        // Constrained VBR caps the frame up front at twice the target less
+        // the reservoir's overrun: (2 * 10240 - reservoir) >> 6 bytes.
+        let cvbr = |reservoir| rate(1275, 1, Some(64_000), Some(reservoir), 960, 3, 1);
+        let r = cvbr(0);
+        assert_eq!((r.nb_compressed_bytes, r.nb_available_bytes), (320, 320));
+        assert_eq!(
+            (r.effective_bytes, r.equiv_rate),
+            (160, 64_000),
+            "the cap moved the target"
+        );
+        assert_eq!(cvbr(4_096).nb_available_bytes, 256);
+        // An overrun past twice the target still leaves a fresh coder 2 bytes.
+        assert_eq!(cvbr(30_000).nb_compressed_bytes, 2);
+        // A cap above the packet changes nothing.
+        assert_eq!(
+            rate(200, 1, Some(64_000), Some(0), 960, 3, 1).nb_compressed_bytes,
+            200
+        );
+        // After SILK the floor is 0: the packet may end where SILK did.
+        let r = rate(160, 280, Some(32_000), Some(30_000), 960, 3, 2);
+        assert_eq!((r.nb_compressed_bytes, r.nb_available_bytes), (35, 0));
+        // CBR has no reservoir to cap against.
+        assert_eq!(
+            rate(1275, 1, None, Some(0), 960, 3, 1).nb_available_bytes,
+            1275
+        );
     }
 
     /// At 2.5 ms the first eight bands hold one bin each, so dynalloc takes
@@ -4763,11 +4886,13 @@ mod tests {
         // A spectrum quiet in the low bands, so raising their follower from
         // the previous frame moves the boosts.
         let band_log_e: Vec<f32> = (0..nb).map(|i| if i < 8 { -4.0 } else { 6.0 }).collect();
-        let run = |lm: usize, prev: f32| {
+        let run = |lm: usize, prev_low: f32, prev_high: f32| {
             let mut offsets = vec![0i32; nb];
             let mut importance = [13.0f32; MAX_NB_EBANDS];
             let mut spread_weight = [32i32; MAX_NB_EBANDS];
-            let prev_band_e = vec![prev; 2 * MAX_NB_EBANDS];
+            let prev_band_e: Vec<f32> = (0..2 * MAX_NB_EBANDS)
+                .map(|i| if i < 8 { prev_low } else { prev_high })
+                .collect();
             dynalloc_analysis(
                 mode,
                 &band_log_e,
@@ -4790,10 +4915,19 @@ mod tests {
             (offsets, importance)
         };
         assert_ne!(
-            run(0, -28.0),
-            run(0, 10.0),
+            run(0, -28.0, -28.0),
+            run(0, 10.0, -28.0),
             "2.5 ms ignored the previous frame"
         );
-        assert_eq!(run(1, -28.0), run(1, 10.0), "5 ms read the previous frame");
+        assert_eq!(
+            run(0, -28.0, -28.0),
+            run(0, -28.0, 10.0),
+            "2.5 ms read the previous frame past band 8"
+        );
+        assert_eq!(
+            run(1, -28.0, -28.0),
+            run(1, 10.0, 10.0),
+            "5 ms read the previous frame"
+        );
     }
 }
