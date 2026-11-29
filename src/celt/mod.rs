@@ -1812,14 +1812,18 @@ fn alloc_trim_analysis(
 ) -> i32 {
     // libopus starts from 4 below an equivalent 64 kb/s, ramping to 5 by 80
     // ("at low bitrate, reducing the trim seems to help"), which moves bits
-    // toward the high bands. Deliberately not followed here. libopus tuned it
-    // by ear alongside an allocator that narrows the coded bandwidth from its
-    // signal analysis, which this one does not (see `signal_bandwidth`), and
-    // the one perceptual result this allocator has, the PEAQ-tuned stereo tilt
-    // below, went the other way. On music at 64 kb/s and below, the base of 4
-    // costs this crate 0.7 to 1.2 dB SNR in VBR, CBR and multi-frame packets
-    // alike. SNR is not perception, so this wants a PEAQ comparison; until one
-    // says otherwise, the base is 5 at every rate.
+    // toward the high bands. Not followed here: in this allocator, which codes
+    // the full bandwidth where libopus narrows it (see `signal_bandwidth`), the
+    // lower base buys nothing measurable and costs SNR.
+    //
+    // Measured 2026-11-29 on six music excerpts (8 s, 48 kHz), complexity 10,
+    // 24 to 72 kb/s, VBR and CBR, 20 and 10 ms, scored with PEAQ Basic (Kabal's
+    // PQevalAudio). Mean ODG, base 5 minus libopus's rule, per configuration:
+    // mono +0.003 to +0.056, 5 better on 32 of 42 pairs; stereo -0.027 to
+    // +0.008, 5 better on 13 of 36, its worst at 32 to 48 kb/s. Overall +0.015
+    // over 78 pairs, all well under the ~0.1 ODG that counts as audible. SNR
+    // favours 5 by 0.4 to 1.0 dB throughout. A stereo-only lower base could be
+    // revisited with a larger corpus; on this evidence it is not worth a rule.
     let mut trim = 5.0f32;
 
     if channels == 2 {
