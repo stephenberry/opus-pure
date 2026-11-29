@@ -1531,6 +1531,69 @@ fn run_prefilter(
     (pf_on, gain1, pitch_index)
 }
 
+/// `celt.h`. The factor of six carries the one frame duration whose rate is not
+/// an integer: at 60 ms there are 16.67 frames per second, and `6*Fs/frame_size`
+/// keeps that exact where a plain division would not.
+pub(crate) fn bits_to_bitrate(bits: i32, fs: i32, frame_size: i32) -> i32 {
+    ((bits as i64 * (6 * fs / frame_size) as i64) / 6) as i32
+}
+
+/// `celt.h`; the inverse of [`bits_to_bitrate`], truncating.
+pub(crate) fn bitrate_to_bits(bitrate: i32, fs: i32, frame_size: i32) -> i32 {
+    ((bitrate as i64 * 6) / (6 * fs / frame_size) as i64) as i32
+}
+
+/// A CELT frame's rate, in the terms `celt_encode_with_ec` computes it before
+/// any analysis runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameRate {
+    /// The VBR target in eighth-bits, or 0 under CBR.
+    vbr_rate: i32,
+    /// What the analysis decisions (tf, spreading, dynalloc) take as the
+    /// frame's size: the target under VBR, else the bytes SILK left.
+    effective_bytes: i32,
+    /// The rate the intensity-stereo decision keys off: the packet's own rate,
+    /// capped by the target when there is one, less an allowance for the
+    /// per-frame overhead of short frames. libopus also keys the trim off it;
+    /// `alloc_trim_analysis` says why this crate does not.
+    equiv_rate: i32,
+}
+
+impl FrameRate {
+    /// `nb_compressed_bytes` is the whole packet's budget, `nb_filled_bytes`
+    /// what SILK already coded into it (0 outside hybrid), `vbr_bitrate` the
+    /// target (`None` for CBR), and `frame_size` counts 48 kHz samples.
+    fn new(
+        nb_compressed_bytes: i32,
+        nb_filled_bytes: i32,
+        vbr_bitrate: Option<i32>,
+        frame_size: usize,
+        lm: usize,
+        channels: usize,
+    ) -> Self {
+        let nb_compressed_bytes = nb_compressed_bytes.min(1275);
+        let lm = lm as i32;
+        let vbr_rate = vbr_bitrate.map_or(0, |b| {
+            bitrate_to_bits(b, 48_000, frame_size as i32) << BITRES
+        });
+        let effective_bytes = if vbr_rate > 0 {
+            vbr_rate >> (3 + BITRES)
+        } else {
+            nb_compressed_bytes - nb_filled_bytes
+        };
+        let frame_overhead = (40 * channels as i32 + 20) * ((400 >> lm) - 50);
+        let mut equiv_rate = ((nb_compressed_bytes * 8 * 50) << (3 - lm)) - frame_overhead;
+        if let Some(bitrate) = vbr_bitrate {
+            equiv_rate = equiv_rate.min(bitrate - frame_overhead);
+        }
+        FrameRate {
+            vbr_rate,
+            effective_bytes,
+            equiv_rate,
+        }
+    }
+}
+
 const STRIDE_ACCESS_PAD: usize = crate::celt::pvq::MAX_PVQ_N * 8;
 
 /// libopus celt_encoder.c `compute_vbr` (float build), minus the pieces that
@@ -1647,8 +1710,12 @@ pub struct CeltEncoder {
     last_coded_bands: i32,
     /// Input bit depth for the dynalloc noise floors (opus lsb_depth).
     pub lsb_depth: i32,
-    /// VBR target in eighth-bits per frame (0 = hard CBR). libopus vbr_rate.
-    pub vbr_rate: i32,
+    /// VBR target bitrate in bits per second, or `None` to fill the buffer the
+    /// caller provides (CBR). libopus `st->bitrate` with `st->vbr` set; `None`
+    /// is its `OPUS_BITRATE_MAX`, which is what the Opus layer hands CELT for
+    /// CBR. The per-frame budget, `effectiveBytes` and `equiv_rate` all derive
+    /// from it in `encode_impl`, as in `celt_encode_with_ec`.
+    pub vbr_bitrate: Option<i32>,
     /// Constrained VBR (libopus default): reservoir-limited drift around target.
     pub constrained_vbr: bool,
     /// What SILK coded in the low band of this hybrid frame (libopus `SILKInfo`,
@@ -1742,15 +1809,18 @@ fn alloc_trim_analysis(
     tf_estimate: f32,
     intensity: i32,
     surround_trim: f32,
-    equiv_rate: i32,
 ) -> i32 {
+    // libopus starts from 4 below an equivalent 64 kb/s, ramping to 5 by 80
+    // ("at low bitrate, reducing the trim seems to help"), which moves bits
+    // toward the high bands. Deliberately not followed here. libopus tuned it
+    // by ear alongside an allocator that narrows the coded bandwidth from its
+    // signal analysis, which this one does not (see `signal_bandwidth`), and
+    // the one perceptual result this allocator has, the PEAQ-tuned stereo tilt
+    // below, went the other way. On music at 64 kb/s and below, the base of 4
+    // costs this crate 0.7 to 1.2 dB SNR in VBR, CBR and multi-frame packets
+    // alike. SNR is not perception, so this wants a PEAQ comparison; until one
+    // says otherwise, the base is 5 at every rate.
     let mut trim = 5.0f32;
-    if equiv_rate < 64000 {
-        trim = 4.0;
-    } else if equiv_rate < 80000 {
-        let frac = (equiv_rate - 64000) as f32 / 1024.0;
-        trim = 4.0 + (1.0 / 16.0) * frac;
-    }
 
     if channels == 2 {
         let mut sum = 0.0f32;
@@ -1840,7 +1910,8 @@ fn dynalloc_analysis(
     vbr: bool,
     constrained_vbr: bool,
     lm: usize,
-    effective_bytes: usize,
+    effective_bytes: i32,
+    prev_band_e: &[f32],
     analysis: &AnalysisInfo,
     importance: &mut [f32],
     spread_weight: &mut [i32],
@@ -1890,10 +1961,26 @@ fn dynalloc_analysis(
         }
     }
 
-    // Make sure dynamic allocation can't bust the budget.
-    if effective_bytes > 50 && lm >= 1 {
+    // Make sure dynamic allocation can't bust the budget: on from 24 kb/s at
+    // 20 ms and 96 kb/s at 2.5 ms (libopus 1.6.1; 1.3 required 50 bytes and
+    // skipped 2.5 ms frames entirely).
+    if effective_bytes >= 30 + 5 * lm as i32 {
         let mut follower = [0.0f32; 2 * MAX_NB_EBANDS];
         let mut last = 0usize;
+        // At 2.5 ms the first eight bands hold one bin each, so their energy is
+        // too noisy to follow alone: take the max with the previous frame's so
+        // at least two bins count (celt_encoder.c `bandLogE3`).
+        let mut band_log_e3 = [0.0f32; 2 * MAX_NB_EBANDS];
+        band_log_e3[..channels * nb].copy_from_slice(&band_log_e2[..channels * nb]);
+        if lm == 0 {
+            for c in 0..channels {
+                for i in 0..end.min(8) {
+                    let k = c * nb + i;
+                    band_log_e3[k] = band_log_e3[k].max(prev_band_e[k]);
+                }
+            }
+        }
+        let band_log_e2 = &band_log_e3[..channels * nb];
         for c in 0..channels {
             let base = c * nb;
             follower[base] = band_log_e2[base];
@@ -1994,9 +2081,9 @@ fn dynalloc_analysis(
             // For CBR and non-transient CVBR frames, limit dynalloc to 2/3 of
             // the bits.
             if (!vbr || (constrained_vbr && !is_transient))
-                && ((tot_boost + boost_bits) >> BITRES >> 3) > 2 * effective_bytes as i32 / 3
+                && ((tot_boost + boost_bits) >> BITRES >> 3) > 2 * effective_bytes / 3
             {
-                let cap = (2 * effective_bytes as i32 / 3) << BITRES << 3;
+                let cap = (2 * effective_bytes / 3) << BITRES << 3;
                 offsets[i] = cap - tot_boost;
                 break;
             } else {
@@ -2036,7 +2123,7 @@ impl CeltEncoder {
             intensity: 0,
             last_coded_bands: 0,
             lsb_depth: 24,
-            vbr_rate: 0,
+            vbr_bitrate: None,
             constrained_vbr: true,
             silk_signal_type: 0,
             silk_offset: 0,
@@ -2150,6 +2237,20 @@ impl CeltEncoder {
             lm = 0;
         }
 
+        let channels_i = channels as i32;
+        let FrameRate {
+            vbr_rate,
+            mut effective_bytes,
+            equiv_rate,
+        } = FrameRate::new(
+            explicit_total_bits.unwrap_or((rc.buf.len() * 8) as i32) >> 3,
+            (rc.tell() + 4) >> 3,
+            self.vbr_bitrate,
+            frame_size,
+            lm,
+            channels,
+        );
+
         let syn_mem_size = 2048 + overlap;
         for c in 0..channels {
             let channel_offset = c * syn_mem_size;
@@ -2248,16 +2349,8 @@ impl CeltEncoder {
         // Reduces energy instability on fricatives at low-bitrate hybrid, while
         // still allowing real transients on vowels (which SILK marks with a
         // small quantization offset). Signal type 2 is voiced.
-        // libopus has `effectiveBytes` in hand well before transient analysis;
-        // here it is computed further down, so take it from the same two places
-        // the reference does: the VBR target, or the packet when there is none.
-        let early_effective_bytes = if self.vbr_rate > 0 {
-            self.vbr_rate >> (3 + BITRES)
-        } else {
-            explicit_total_bits.unwrap_or_else(|| (rc.buf.len() * 8) as i32) / 8
-        };
         let allow_weak_transients =
-            start_band != 0 && early_effective_bytes < 15 && self.silk_signal_type != 2;
+            start_band != 0 && effective_bytes < 15 && self.silk_signal_type != 2;
         let is_transient = if self.complexity >= 1 {
             transient_analysis(
                 in_buf,
@@ -2347,11 +2440,12 @@ impl CeltEncoder {
             //
             // CBR frames keep their full size (the packet length is fixed), so
             // the shrink is VBR-only, exactly as in the C.
-            if self.vbr_rate > 0 {
+            if vbr_rate > 0 {
                 let filled = (rc.tell() + 7) >> 3;
                 let nb_compressed = (total_bits >> 3).min(filled + 2).max(2);
                 rc.shrink(nb_compressed as u32);
                 total_bits = nb_compressed * 8;
+                effective_bytes = nb_compressed;
             }
             rc.nbits_total += total_bits - rc.tell();
         }
@@ -2437,6 +2531,15 @@ impl CeltEncoder {
             self.w_band_log_e2[..nb_ebands * channels].copy_from_slice(band_log_e);
         }
 
+        // libopus runs dynalloc before coarse quantisation and its 2.5 ms path
+        // reads the previous frame's energies; here coarse quantisation comes
+        // first and overwrites them, so keep a copy for that one path.
+        let mut prev_band_e = [0.0f32; 2 * MAX_NB_EBANDS];
+        if lm == 0 {
+            prev_band_e[..nb_ebands * channels]
+                .copy_from_slice(&self.old_band_e[..nb_ebands * channels]);
+        }
+
         let intra_ener = if self.complexity >= 4 {
             false
         } else {
@@ -2467,7 +2570,6 @@ impl CeltEncoder {
         // importance[] weights the tf Viterbi costs and spread_weight[] feeds
         // the spreading decision. The boost FLAGS are still written later, in
         // bitstream order.
-        let effective_bytes = ((total_bits / 8) as usize).max(1);
         let mut importance = [13.0f32; MAX_NB_EBANDS];
         let mut spread_weight = [32i32; MAX_NB_EBANDS];
         self.w_offsets[..nb_ebands].fill(0);
@@ -2483,10 +2585,11 @@ impl CeltEncoder {
                 &mut self.w_offsets[..nb_ebands],
                 self.lsb_depth,
                 is_transient,
-                self.vbr_rate > 0,
+                vbr_rate > 0,
                 self.constrained_vbr,
                 lm,
                 effective_bytes,
+                &prev_band_e,
                 &self.analysis,
                 &mut importance,
                 &mut spread_weight,
@@ -2495,14 +2598,15 @@ impl CeltEncoder {
 
         self.w_tf_res[..nb_ebands].fill(0);
         let tf_res = &mut self.w_tf_res[..nb_ebands];
-        let lambda = 80.max(20480 / effective_bytes + 2) as i32;
+        // Only read when tf analysis runs, which needs at least 15 bytes.
+        let lambda = 80.max(20480 / effective_bytes.max(1) + 2);
 
         // libopus disables variable TF resolution for hybrid outright, and at
         // very low bitrate (`celt_encoder.c`: `enable_tf_analysis`). Running it
         // in hybrid anyway spends bits on `tf_res` that the reference never
         // codes, and picks a different transform resolution for the high band.
         let hybrid = start_band != 0;
-        let tf_select = if effective_bytes >= 15 * channels && !hybrid && self.complexity >= 2 {
+        let tf_select = if effective_bytes >= 15 * channels_i && !hybrid && self.complexity >= 2 {
             tf_analysis(
                 mode,
                 end_band,
@@ -2547,7 +2651,6 @@ impl CeltEncoder {
         };
 
         let mut stereo_saving = 0.0f32;
-        let equiv_rate = (total_bits * 48000) / frame_size as i32;
         if channels == 2 {
             self.intensity = hysteresis_decision(
                 equiv_rate / 1000,
@@ -2569,10 +2672,10 @@ impl CeltEncoder {
                 rc.encode_icdf(self.spread_decision, &SPREAD_ICDF, 5);
             }
         } else if rc.tell() + 4 <= total_bits {
-            if is_transient || self.complexity < 3 || effective_bytes < 10 * channels {
+            if is_transient || self.complexity < 3 || effective_bytes < 10 * channels_i {
                 self.spread_decision = SPREAD_NORMAL;
             } else {
-                let update_hf = lm == mode.max_lm;
+                let update_hf = pf_on && !short_blocks;
                 self.spread_decision = spreading_decision(
                     mode,
                     x,
@@ -2650,7 +2753,6 @@ impl CeltEncoder {
             tf_estimate,
             self.intensity,
             0.0,
-            equiv_rate,
         );
         // libopus celt_encoder.c: alloc_trim is 5 UNLESS there is room to code the
         // analysis value — the decoder falls back to 5 when the trim isn't coded,
@@ -2668,10 +2770,9 @@ impl CeltEncoder {
         // ---- VBR: pick this frame's size and shrink the coder to it ----
         // (libopus celt_encoder.c `if (vbr_rate>0)`; runs between the trim and the
         // allocation so the allocator sees the final budget.)
-        let total_bits = if self.vbr_rate > 0 {
+        let total_bits = if vbr_rate > 0 {
             let hybrid = start_band != 0;
             let lm_diff = mode.max_lm as i32 - lm as i32;
-            let vbr_rate = self.vbr_rate;
             let mut base_target = if hybrid {
                 0.max(vbr_rate - ((9 * channels as i32 + 4) << BITRES))
             } else {
@@ -4533,7 +4634,7 @@ mod tests {
         let mut enc = CeltEncoder::new(mode, channels);
         enc.complexity = 9;
         // 96 kb/s VBR at 20 ms, as the Opus layer computes it.
-        enc.vbr_rate = 96_000 * frame_size as i32 / (48_000 >> BITRES);
+        enc.vbr_bitrate = Some(96_000);
         let mut dec = CeltDecoder::new(mode, channels);
 
         // Bursts of low-passed noise separated by digital silence.
@@ -4594,5 +4695,101 @@ mod tests {
             );
         }
         assert!(silent_frames > 0, "no frame was coded as silence");
+    }
+
+    /// The frame's rate terms, against `celt_encode_with_ec` worked by hand.
+    #[test]
+    fn frame_rate_matches_celt_encode_with_ec() {
+        let rate = |packet, filled, target, frame_size, lm, channels| {
+            FrameRate::new(packet, filled, target, frame_size, lm, channels)
+        };
+        // VBR, 20 ms: everything comes from the target. The buffer is the
+        // 1275-byte maximum, which used to stand in for both values.
+        let vbr_rate = (64_000 * 6 / (6 * 48_000 / 960)) << BITRES;
+        assert_eq!(
+            rate(1275, 0, Some(64_000), 960, 3, 1),
+            FrameRate {
+                vbr_rate,
+                effective_bytes: 160,
+                equiv_rate: 64_000
+            }
+        );
+        // VBR, 10 ms stereo: equiv_rate loses the per-frame overhead,
+        // (40 * 2 + 20) * ((400 >> 2) - 50).
+        let vbr_rate = (64_000 * 6 / (6 * 48_000 / 480)) << BITRES;
+        assert_eq!(
+            rate(1275, 0, Some(64_000), 480, 2, 2),
+            FrameRate {
+                vbr_rate,
+                effective_bytes: 80,
+                equiv_rate: 64_000 - 5_000
+            }
+        );
+        // CBR, 2.5 ms mono: no target, so the packet sets both.
+        assert_eq!(
+            rate(40, 0, None, 120, 0, 1),
+            FrameRate {
+                vbr_rate: 0,
+                effective_bytes: 40,
+                equiv_rate: ((40 * 8 * 50) << 3) - 60 * (400 - 50),
+            }
+        );
+        // CBR hybrid: the bytes SILK filled are not CELT's to spend, but the
+        // equivalent rate is the whole packet's.
+        assert_eq!(
+            rate(60, 35, None, 960, 3, 2),
+            FrameRate {
+                vbr_rate: 0,
+                effective_bytes: 25,
+                equiv_rate: 60 * 8 * 50
+            }
+        );
+        // A packet larger than one frame can carry is capped first.
+        assert_eq!(rate(1500, 0, None, 960, 3, 1).equiv_rate, 1275 * 8 * 50);
+    }
+
+    /// At 2.5 ms the first eight bands hold one bin each, so dynalloc takes
+    /// the max with the previous frame's energy there (libopus 1.6.1). At any
+    /// other frame size the previous energies must not matter.
+    #[test]
+    fn dynalloc_reads_previous_energies_only_at_2_5_ms() {
+        let mode = modes::default_mode();
+        let nb = mode.nb_ebands;
+        let end = nb;
+        // A spectrum quiet in the low bands, so raising their follower from
+        // the previous frame moves the boosts.
+        let band_log_e: Vec<f32> = (0..nb).map(|i| if i < 8 { -4.0 } else { 6.0 }).collect();
+        let run = |lm: usize, prev: f32| {
+            let mut offsets = vec![0i32; nb];
+            let mut importance = [13.0f32; MAX_NB_EBANDS];
+            let mut spread_weight = [32i32; MAX_NB_EBANDS];
+            let prev_band_e = vec![prev; 2 * MAX_NB_EBANDS];
+            dynalloc_analysis(
+                mode,
+                &band_log_e,
+                &band_log_e,
+                0,
+                end,
+                1,
+                &mut offsets,
+                24,
+                false,
+                true,
+                false,
+                lm,
+                400,
+                &prev_band_e,
+                &AnalysisInfo::default(),
+                &mut importance,
+                &mut spread_weight,
+            );
+            (offsets, importance)
+        };
+        assert_ne!(
+            run(0, -28.0),
+            run(0, 10.0),
+            "2.5 ms ignored the previous frame"
+        );
+        assert_eq!(run(1, -28.0), run(1, 10.0), "5 ms read the previous frame");
     }
 }

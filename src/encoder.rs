@@ -1,7 +1,7 @@
 //! The Opus encoder.
 
 use crate::analysis;
-use crate::celt::{self, CeltEncoder};
+use crate::celt::{self, CeltEncoder, bitrate_to_bits, bits_to_bitrate};
 use crate::config::{Application, Bandwidth, OpusMode, RateControl, Signal};
 use crate::hp_cutoff::hp_cutoff;
 use crate::range_coder::RangeCoder;
@@ -596,17 +596,6 @@ fn compute_mode_threshold(
     }
 
     threshold
-}
-
-/// `celt.h`. The factor of six carries the one frame duration whose rate is not
-/// an integer: at 60 ms there are 16.67 frames per second, and `6*Fs/frame_size`
-/// keeps that exact where a plain division would not.
-fn bits_to_bitrate(bits: i32, fs: i32, frame_size: i32) -> i32 {
-    ((bits as i64 * (6 * fs / frame_size) as i64) / 6) as i32
-}
-
-fn bitrate_to_bits(bitrate: i32, fs: i32, frame_size: i32) -> i32 {
-    ((bitrate as i64 * 6) / (6 * fs / frame_size) as i64) as i32
 }
 
 /// The SILK share of a hybrid packet's rate (`opus_encoder.c`).
@@ -2143,17 +2132,19 @@ impl OpusEncoder {
             // the setting into account.
             self.celt_enc.constrained_vbr =
                 mode != OpusMode::Hybrid && self.rate_control != RateControl::Vbr;
-            self.celt_enc.vbr_rate = if self.rate_control.is_cbr() {
-                0
+            // CBR hands CELT no target (`OPUS_BITRATE_MAX`): it fills the
+            // packet it is given. VBR hands it the bitrate, from which it
+            // derives the frame's budget as well as the rate its analysis
+            // decisions key off.
+            self.celt_enc.vbr_bitrate = if self.rate_control.is_cbr() {
+                None
             } else {
-                let den = self.sampling_rate >> 3; // Fs >> BITRES
                 // In hybrid, CELT codes only the high band, so its target is
                 // what SILK did not take (`opus_encoder.c`: `OPUS_SET_BITRATE
                 // (st->bitrate_bps - st->silk_mode.bitRate)`). Handing it the
                 // whole packet's rate and then adding the SILK bits back via
                 // `target += tell` counts the low band twice.
-                let rate = self.bitrate_bps - hybrid_silk_rate;
-                ((rate as i64 * frame_size as i64 + (den >> 1) as i64) / den as i64) as i32
+                Some(self.bitrate_bps - hybrid_silk_rate)
             };
 
             // Filled above from the delayed timeline, planar, for every mode
