@@ -84,6 +84,19 @@
 //! CELT entries. The stereo one exists specifically to cover SILK's per-channel
 //! hybrid allocation, which this port had been computing at the full stereo rate.
 //!
+//! The two 128 kb/s CELT entries moved on 2026-11-29. After coding a frame,
+//! the CELT encoder padded the range coder out to its budget with zero bytes
+//! written at the end of the buffer, while up to 32 raw bits were still waiting
+//! in the end window. Those bits were flushed behind the padding, where the
+//! decoder never reads, so it read zeros in place of the frame's last-coded
+//! raw bits: PVQ codeword bits, fine-energy bits or the anti-collapse flag.
+//! libopus does no such padding (`ec_enc_done` zero-fills the gap), and
+//! neither does this crate now. Only frames that leave bits unused are
+//! affected, which in this table means the 128 kb/s entries. Byte lengths are
+//! unchanged. `celt::tests::encoder_energy_state_tracks_decoder_across_silence`
+//! catches the fine-energy form of it; the PVQ form changes no state the
+//! encoder keeps, so only these hashes guard it.
+//!
 //! Re-freeze with: `cargo test --release --test bitstream_stability -- --nocapture`
 
 mod common;
@@ -198,7 +211,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 128_000,
         content: "music",
         frame_ms: 20,
-        hash: 0x1330_5dd3_02c1_f1a2,
+        hash: 0x51ad_0c3b_4efc_76a4,
         len: 32100,
     },
     Frozen {
@@ -208,7 +221,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 128_000,
         content: "music",
         frame_ms: 20,
-        hash: 0x7d26_9362_79ef_7dff,
+        hash: 0x99a3_db62_b06f_bd4f,
         len: 32100,
     },
     Frozen {
