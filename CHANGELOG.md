@@ -2,7 +2,7 @@
 
 Notable changes to this crate, newest first. Nothing is recorded here from before the first public release; what this crate changed relative to the fork it came from is described in [ATTRIBUTION.md](ATTRIBUTION.md).
 
-## Unreleased
+## 0.2.6 — 2026-11-29
 
 - **Fixed CELT sounds starting too quiet after digital silence.** The encoder did not reset its band energies after a silent frame as the decoder does, so the first frames of a sound after silence could decode up to 20 dB too quiet. Thanks to @Sugo-Labs (#10).
 - **Fixed lost bits at the end of some CELT frames.** A frame that left bits unused could lose up to 32 of its last-coded pulse and energy bits, which the decoder read as zeros. The error was usually small, and largest at high bitrates and narrow bandwidths.
