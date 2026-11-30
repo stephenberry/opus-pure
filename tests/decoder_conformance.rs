@@ -201,10 +201,18 @@ fn encode(rate: i32, channels: usize, bitrate: i32) -> Vec<Vec<u8>> {
     } else {
         mono
     };
-    Codec::new(rate, channels, Application::Voip)
-        .bitrate(bitrate)
+    stereo_kept(Codec::new(rate, channels, Application::Voip).bitrate(bitrate))
         .roundtrip(&pcm)
         .packets
+}
+
+/// The stereo rows pin the decoding of stereo SILK, so they keep the image even
+/// at rates where the encoder would otherwise code the mono downmix.
+fn stereo_kept(mut codec: Codec) -> Codec {
+    if codec.enc.channels() == 2 {
+        codec.enc.force_channels = Some(2);
+    }
+    codec
 }
 
 /// Concealment and recovery, against libopus decoding the same packets with the
@@ -246,8 +254,7 @@ fn silk_decode_matches_libopus() {
         } else {
             mono
         };
-        let r = Codec::new(f.rate, f.channels, Application::Voip)
-            .bitrate(f.bitrate)
+        let r = stereo_kept(Codec::new(f.rate, f.channels, Application::Voip).bitrate(f.bitrate))
             .roundtrip(&pcm);
 
         assert!(

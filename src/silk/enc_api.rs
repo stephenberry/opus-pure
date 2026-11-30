@@ -562,6 +562,9 @@ pub fn silk_encode_frame(
 /// `samples_l` is read; in stereo the two are converted to an adaptive mid/side
 /// pair here rather than by the caller, because the conversion depends on the
 /// frame's bit budget and on state that has to advance in step with the coder.
+/// `to_mono` asks a stereo encode to fade its side channel out over this
+/// packet, the last stereo one before the stream turns mono.
+#[allow(clippy::too_many_arguments)]
 pub fn silk_encode(
     ps_enc: &mut SilkEncoder,
     samples_l: &[i16],
@@ -572,6 +575,7 @@ pub fn silk_encode(
     max_bits: i32,
     use_cbr: i32,
     activity: i32,
+    to_mono: bool,
 ) -> i32 {
     let n_channels = ps_enc.n_channels_internal.clamp(1, 2) as usize;
     let n_frames_per_packet = ps_enc.state[0].s_cmn.n_frames_per_packet;
@@ -768,7 +772,7 @@ pub fn silk_encode(
                 // The previous frame's speech activity: this frame's has not
                 // been measured yet, and libopus reads it in the same order.
                 ps_enc.state[0].s_cmn.speech_activity_q8,
-                false,
+                to_mono,
                 fs_khz,
                 frame_length,
             );

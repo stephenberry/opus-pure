@@ -609,6 +609,7 @@ fn enc_input_delay(fs_hz_in: i32, fs_hz_out: i32) -> Option<usize> {
 /// rate pair that *did* resample got it twice and came out 10 samples of
 /// SILK-internal rate late — 30 at 48 kHz, 15 at 24 kHz. Keep the delay here,
 /// where there is exactly one of it.
+#[derive(Clone)]
 pub enum SilkEncoderResampler {
     /// The API rate is above SILK's internal rate, so the samples go through
     /// the AR2 + FIR chain.
@@ -638,6 +639,7 @@ impl SilkEncoderResampler {
 
 /// `USE_silk_resampler_copy`: sample values pass straight through, but the
 /// delay buffer still runs.
+#[derive(Clone)]
 pub struct SilkPassthroughResampler {
     delay_buf: [i16; 48],
     input_delay: usize,
@@ -667,6 +669,7 @@ impl SilkPassthroughResampler {
     }
 }
 
+#[derive(Clone)]
 pub struct SilkDownFirResampler {
     s_iir: [i32; 2],
     s_fir: [i32; RESAMPLER_DOWN_ORDER_FIR2],

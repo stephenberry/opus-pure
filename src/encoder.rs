@@ -1,7 +1,7 @@
 //! The Opus encoder.
 
 use crate::analysis;
-use crate::celt::{self, CeltEncoder};
+use crate::celt::{self, CeltEncoder, bitrate_to_bits, bits_to_bitrate};
 use crate::config::{Application, Bandwidth, OpusMode, RateControl, Signal};
 use crate::hp_cutoff::hp_cutoff;
 use crate::range_coder::RangeCoder;
@@ -131,6 +131,25 @@ pub struct OpusEncoder {
     pub force_bandwidth: Option<Bandwidth>,
     /// OPUS_SET_SIGNAL: force the voice/music bias (None = auto from analysis).
     pub signal_type: Option<Signal>,
+    /// Code a stereo input as `Some(1)` or `Some(2)` channels whatever the
+    /// bitrate (libopus `OPUS_SET_FORCE_CHANNELS`). Default `None`.
+    ///
+    /// Left to itself, a stereo encoder codes the mono downmix when its rate is
+    /// too low to spend on the stereo image: below roughly 17 kb/s for music
+    /// and 19 kb/s for speech at 20 ms, and at higher rates for shorter frames,
+    /// which cost more per second in overhead. `Some(2)` keeps the image at any
+    /// rate. Anything but 1 or 2, or more channels than the encoder takes, is
+    /// an `InvalidArgument`.
+    pub force_channels: Option<usize>,
+    /// Channels the current packet codes: the input's, or 1 for a stereo
+    /// input coded as its downmix. libopus `stream_channels`.
+    stream_channels: usize,
+    /// `stream_channels` of the previous packet; `None` before the first.
+    prev_channels: Option<usize>,
+    /// The stream is turning mono: this packet stays stereo while SILK fades
+    /// its side channel out, so the switch is not heard (libopus
+    /// `silk_mode.toMono`).
+    to_mono: bool,
     /// OPUS_SET_MAX_BANDWIDTH: cap the automatically-selected bandwidth.
     pub max_bandwidth: Bandwidth,
     /// Tonality/music/bandwidth analysis (libopus src/analysis.c); runs when
@@ -482,6 +501,11 @@ fn emit_one_frame_packet(output: &mut [u8], toc: u8, frame: &[u8], target_total:
 // NB<->MB, MB<->WB, WB<->SWB, SWB<->FB, interpolated voice<->music by voice_est^2.
 const MONO_VOICE_BANDWIDTH_THRESHOLDS: [i32; 8] = [9000, 700, 9000, 700, 13500, 1000, 14000, 2000];
 const MONO_MUSIC_BANDWIDTH_THRESHOLDS: [i32; 8] = [9000, 700, 9000, 700, 11000, 1000, 12000, 2000];
+/// Equivalent rates above which a stereo input keeps its image, for speech
+/// and for music (libopus `stereo_voice_threshold`, `stereo_music_threshold`).
+const STEREO_VOICE_THRESHOLD: i32 = 19000;
+const STEREO_MUSIC_THRESHOLD: i32 = 17000;
+
 const STEREO_VOICE_BANDWIDTH_THRESHOLDS: [i32; 8] =
     [9000, 700, 9000, 700, 13500, 1000, 14000, 2000];
 const STEREO_MUSIC_BANDWIDTH_THRESHOLDS: [i32; 8] =
@@ -596,17 +620,6 @@ fn compute_mode_threshold(
     }
 
     threshold
-}
-
-/// `celt.h`. The factor of six carries the one frame duration whose rate is not
-/// an integer: at 60 ms there are 16.67 frames per second, and `6*Fs/frame_size`
-/// keeps that exact where a plain division would not.
-fn bits_to_bitrate(bits: i32, fs: i32, frame_size: i32) -> i32 {
-    ((bits as i64 * (6 * fs / frame_size) as i64) / 6) as i32
-}
-
-fn bitrate_to_bits(bitrate: i32, fs: i32, frame_size: i32) -> i32 {
-    ((bitrate as i64 * 6) / (6 * fs / frame_size) as i64) as i32
 }
 
 /// The SILK share of a hybrid packet's rate (`opus_encoder.c`).
@@ -796,6 +809,10 @@ impl OpusEncoder {
             first_frame: true,
             force_bandwidth: None,
             signal_type: None,
+            force_channels: None,
+            stream_channels: channels,
+            prev_channels: None,
+            to_mono: false,
             max_bandwidth: Bandwidth::Fullband,
             tonality: analysis::TonalityAnalysisState::new(sampling_rate),
             analysis_kfft: celt::kiss_fft::KissFftState::new(480),
@@ -888,6 +905,7 @@ impl OpusEncoder {
         fresh.packet_loss_perc = self.packet_loss_perc;
         fresh.force_bandwidth = self.force_bandwidth;
         fresh.signal_type = self.signal_type;
+        fresh.force_channels = self.force_channels;
         fresh.max_bandwidth = self.max_bandwidth;
         fresh.lsb_depth = self.lsb_depth;
         *self = fresh;
@@ -1025,6 +1043,13 @@ impl OpusEncoder {
             MAX_BITRATE_BPS_PER_CHANNEL * self.channels as i32,
         );
         self.complexity = self.complexity.clamp(0, 10);
+        if let Some(n) = self.force_channels
+            && !(1..=self.channels).contains(&n)
+        {
+            return Err(Error::InvalidArgument(
+                "force_channels must be 1 or 2, and no more than the encoder's channel count",
+            ));
+        }
         self.packet_loss_perc = self.packet_loss_perc.clamp(0, 100);
         self.lsb_depth = self.lsb_depth.clamp(8, MAX_ENCODING_DEPTH);
         Ok(())
@@ -1140,12 +1165,41 @@ impl OpusEncoder {
         // Mode selection: match C's opus_encode_native() behavior.
         // C reference auto-selects between SILK_ONLY and CELT_ONLY; Hybrid is
         // produced afterwards by bandwidth overrides (SILK-only + FB/SWB → Hybrid).
+        // ---- Rate-dependent mono/stereo decision (opus_encoder.c:1428) ----
+        // A stereo input codes its downmix when the rate cannot pay for the
+        // image. The threshold leans from music's to speech's with the voice
+        // estimate, and 1 kb/s of hysteresis keeps it from flapping.
+        self.stream_channels = match self.force_channels {
+            Some(n) if self.channels == 2 => n,
+            _ if self.channels == 2 => {
+                let equiv = compute_equiv_rate(
+                    self.bitrate_bps,
+                    self.channels,
+                    packet_rate,
+                    !self.rate_control.is_cbr(),
+                    self.complexity,
+                    self.packet_loss_perc,
+                );
+                let voice_est = self.compute_voice_est();
+                let mut threshold = STEREO_MUSIC_THRESHOLD
+                    + ((voice_est * voice_est * (STEREO_VOICE_THRESHOLD - STEREO_MUSIC_THRESHOLD))
+                        >> 14);
+                threshold += if self.stream_channels == 2 {
+                    -1000
+                } else {
+                    1000
+                };
+                if equiv > threshold { 2 } else { 1 }
+            }
+            _ => self.channels,
+        };
+
         let mut mode = if self.application == Application::RestrictedLowDelay {
             OpusMode::CeltOnly
         } else {
             let equiv = compute_equiv_rate(
                 self.bitrate_bps,
-                self.channels,
+                self.stream_channels,
                 packet_rate,
                 !self.rate_control.is_cbr(),
                 self.complexity,
@@ -1176,6 +1230,26 @@ impl OpusEncoder {
                 OpusMode::SilkOnly
             }
         };
+        // Frames under 10 ms are CELT whatever the rate, and libopus settles
+        // that before choosing a bandwidth: the bandwidth caps that only SILK
+        // needs must not reach them.
+        mode = coerce_mode_for_packet_rate(mode, packet_rate);
+
+        // SILK turns mono over one more stereo packet, fading the side channel
+        // out, so the switch is not heard (opus_encoder.c:1562). CELT on
+        // either side of the switch makes it at once.
+        if self.stream_channels == 1
+            && self.prev_channels == Some(2)
+            && !self.to_mono
+            && mode != OpusMode::CeltOnly
+            && self.prev_enc_mode != Some(OpusMode::CeltOnly)
+        {
+            self.to_mono = true;
+            self.stream_channels = 2;
+        } else {
+            self.to_mono = false;
+        }
+        self.prev_channels = Some(self.stream_channels);
 
         // ---- Automatic rate-dependent bandwidth selection (opus_encoder.c:1456) ----
         // Walk down from FB; stop at the first bandwidth whose hysteresis-adjusted
@@ -1186,14 +1260,16 @@ impl OpusEncoder {
         {
             let equiv = compute_equiv_rate(
                 self.bitrate_bps,
-                self.channels,
+                self.stream_channels,
                 packet_rate,
                 !self.rate_control.is_cbr(),
                 self.complexity,
                 self.packet_loss_perc,
             );
             let voice_est: i32 = self.compute_voice_est();
-            let (vt, mt) = if self.channels == 2 {
+            // The stereo tables follow the input, not this packet's channels:
+            // an input that may turn back to stereo keeps their thresholds.
+            let (vt, mt) = if self.channels == 2 && self.force_channels != Some(1) {
                 (
                     &STEREO_VOICE_BANDWIDTH_THRESHOLDS,
                     &STEREO_MUSIC_BANDWIDTH_THRESHOLDS,
@@ -1280,7 +1356,7 @@ impl OpusEncoder {
                 && self.force_bandwidth.is_none()
                 && mode != OpusMode::CeltOnly
             {
-                let ch = self.channels as i32;
+                let ch = self.stream_channels as i32;
                 let equiv2 = equiv; // same 20-ms equivalent rate as the walk
                 let min_det = if equiv2 <= 18000 * ch && mode == OpusMode::CeltOnly {
                     NB
@@ -1339,7 +1415,7 @@ impl OpusEncoder {
         {
             let equiv = compute_equiv_rate(
                 self.bitrate_bps,
-                self.channels,
+                self.stream_channels,
                 packet_rate,
                 !self.rate_control.is_cbr(),
                 self.complexity,
@@ -1385,7 +1461,7 @@ impl OpusEncoder {
         // stereo hybrid to CELT-FB except at the low rates where it wins. (Force
         // via OPUS_SET_BANDWIDTH if the true hybrid path is wanted.) The clean
         // fix is float stereo SILK — a large port, tracked in the roadmap.
-        if self.channels == 2 && mode == OpusMode::Hybrid && self.bitrate_bps > 28000 {
+        if self.stream_channels == 2 && mode == OpusMode::Hybrid && self.bitrate_bps > 28000 {
             mode = OpusMode::CeltOnly;
             self.bandwidth = Bandwidth::Fullband;
         }
@@ -1476,7 +1552,7 @@ impl OpusEncoder {
         // conceals it. Coding some frames and starving the rest would desync
         // the stream instead.
         if max_len_sum < 3 * nb_frames {
-            let toc = gen_toc(mode, frame_rate, self.bandwidth, self.channels);
+            let toc = gen_toc(mode, frame_rate, self.bandwidth, self.stream_channels);
             for _ in 0..nb_frames {
                 rp.cat(&[toc])?;
             }
@@ -1638,6 +1714,7 @@ impl OpusEncoder {
                 // costs a transition artifact, never decoder sync.
                 self.celt_enc
                     .set_upsample(celt_upsample(self.sampling_rate));
+                self.celt_enc.set_stream_channels(self.stream_channels);
                 let prefill = celt_prefill_samples(self.sampling_rate);
                 if self.celt_prefill_tail.len() == prefill * ch {
                     let mut dummy = RangeCoder::new_encoder(2);
@@ -1734,7 +1811,7 @@ impl OpusEncoder {
             }
         }
 
-        let toc = gen_toc(mode, frame_rate, self.bandwidth, self.channels);
+        let toc = gen_toc(mode, frame_rate, self.bandwidth, self.stream_channels);
         output[0] = toc;
 
         // ---- DTX decision (opus_encoder.c:2137 decide_dtx_mode) ----
@@ -1824,15 +1901,11 @@ impl OpusEncoder {
             let frame_ms = (frame_size as i32 * 1000) / self.sampling_rate;
             // A stream that codes stereo needs its second channel built and the
             // mid/side smoothers primed before the first frame that uses them.
-            let n_channels_internal = self.channels as i32;
-            let channels_changed = n_channels_internal != self.silk_enc.n_channels_internal;
-            if n_channels_internal > self.silk_enc.n_channels_internal {
+            let n_channels_internal = self.stream_channels as i32;
+            let prev_channels_internal = self.silk_enc.n_channels_internal;
+            if n_channels_internal > prev_channels_internal {
                 silk_init_encoder(&mut self.silk_enc.state[1], 0);
                 self.silk_enc.stereo.reset_for_stereo();
-                // Both resamplers are rebuilt below, so the two channels start
-                // from the same state: were they to start at different points,
-                // the first stereo frame would carry a phase difference that is
-                // purely an artefact of the filters and not of the image.
             }
             self.silk_enc.n_channels_internal = n_channels_internal;
 
@@ -1845,9 +1918,8 @@ impl OpusEncoder {
             // What must stay gated is the *resampler*, whose filter memory is
             // real audio history: rebuilding it every frame would restart the
             // filter mid-stream.
-            let resampler_stale = !self.silk_initialized
-                || self.silk_enc.state[0].s_cmn.fs_khz != silk_fs_khz
-                || channels_changed;
+            let resampler_stale =
+                !self.silk_initialized || self.silk_enc.state[0].s_cmn.fs_khz != silk_fs_khz;
             for ch in 0..n_channels_internal as usize {
                 silk_control_encoder(
                     &mut self.silk_enc.state[ch],
@@ -1864,6 +1936,12 @@ impl OpusEncoder {
                     silk::resampler::SilkEncoderResampler::new(self.sampling_rate, silk_fs_hz);
                 self.down_fir_r =
                     silk::resampler::SilkEncoderResampler::new(self.sampling_rate, silk_fs_hz);
+            } else if n_channels_internal > prev_channels_internal && self.channels == 2 {
+                // Turning stereo: the right channel's resampler starts from the
+                // left's state, which has been carrying the downmix, so the
+                // first stereo frame has no phase step that is purely the
+                // filters' (enc_API.c).
+                self.down_fir_r = self.down_fir_l.clone();
             }
 
             // SILK prefill after CELT-only (opus_encoder.c prefill=1): run 10 ms
@@ -1940,7 +2018,7 @@ impl OpusEncoder {
 
             let input_i16 = &self.buf_filtered;
 
-            let (silk_left, silk_right): (&[i16], &[i16]) = if self.channels == 2 {
+            let (silk_left, silk_right): (&[i16], &[i16]) = if n_channels_internal == 2 {
                 // Stereo SILK/hybrid: deinterleave and resample EACH channel to
                 // the SILK-internal rate with its own filter state, then hand
                 // both to silk_encode. The mid/side conversion happens in there,
@@ -1968,6 +2046,42 @@ impl OpusEncoder {
                 self.buf_right
                     .copy_from_slice(&self.buf_stereo_side[..ds_len]);
                 (&self.buf_left[..ds_len], &self.buf_right[..ds_len])
+            } else if self.channels == 2 {
+                // A stereo input coded as mono: SILK codes the downmix, taken
+                // before resampling (enc_API.c). Over the first SILK frame after
+                // stereo both resamplers carry it and their outputs are
+                // averaged, so neither channel's filter history is dropped at
+                // the switch.
+                let frame_length = input_i16.len() / 2;
+                self.buf_left.resize(frame_length, 0);
+                for i in 0..frame_length {
+                    let sum = input_i16[2 * i] as i32 + input_i16[2 * i + 1] as i32;
+                    self.buf_left[i] = ((sum + 1) >> 1) as i16;
+                }
+                let ds_len =
+                    frame_length * silk_fs_khz as usize / (self.sampling_rate as usize / 1000);
+                self.buf_silk_input.resize(ds_len, 0);
+                if let Some(r) = &mut self.down_fir_l {
+                    r.process(&mut self.buf_silk_input, &self.buf_left);
+                } else {
+                    self.buf_silk_input
+                        .copy_from_slice(&self.buf_left[..ds_len]);
+                }
+                if prev_channels_internal == 2
+                    && let Some(r) = &mut self.down_fir_r
+                {
+                    self.buf_stereo_side.resize(ds_len, 0);
+                    r.process(&mut self.buf_stereo_side, &self.buf_left);
+                    let first_frame =
+                        (self.silk_enc.state[0].s_cmn.frame_length as usize).min(ds_len);
+                    for (m, &o) in self.buf_silk_input[..first_frame]
+                        .iter_mut()
+                        .zip(&self.buf_stereo_side)
+                    {
+                        *m = ((*m as i32 + o as i32) >> 1) as i16;
+                    }
+                }
+                (&self.buf_silk_input[..], &[][..])
             } else {
                 // Mono. When the API rate is above SILK's internal rate this
                 // is a direct FIR for the whole ratio, never a chain of
@@ -2017,7 +2131,7 @@ impl OpusEncoder {
                     frame20ms,
                     !self.rate_control.is_cbr(),
                     self.lbrr_coded,
-                    self.channels,
+                    self.stream_channels,
                 );
                 hybrid_silk_rate = r;
                 r
@@ -2044,7 +2158,7 @@ impl OpusEncoder {
                         frame20ms,
                         !self.rate_control.is_cbr(),
                         self.lbrr_coded,
-                        self.channels,
+                        self.stream_channels,
                     );
                     max_bit_rate * frame_size as i32 / self.sampling_rate
                 }
@@ -2068,6 +2182,7 @@ impl OpusEncoder {
                 silk_max_bits,
                 silk_use_cbr,
                 1,
+                self.to_mono,
             );
             if ret != 0 {
                 return Err(Error::Internal("SILK encoding failed"));
@@ -2143,17 +2258,19 @@ impl OpusEncoder {
             // the setting into account.
             self.celt_enc.constrained_vbr =
                 mode != OpusMode::Hybrid && self.rate_control != RateControl::Vbr;
-            self.celt_enc.vbr_rate = if self.rate_control.is_cbr() {
-                0
+            // CBR hands CELT no target (`OPUS_BITRATE_MAX`): it fills the
+            // packet it is given. VBR hands it the bitrate, from which it
+            // derives the frame's budget as well as the rate its analysis
+            // decisions key off.
+            self.celt_enc.vbr_bitrate = if self.rate_control.is_cbr() {
+                None
             } else {
-                let den = self.sampling_rate >> 3; // Fs >> BITRES
                 // In hybrid, CELT codes only the high band, so its target is
                 // what SILK did not take (`opus_encoder.c`: `OPUS_SET_BITRATE
                 // (st->bitrate_bps - st->silk_mode.bitRate)`). Handing it the
                 // whole packet's rate and then adding the SILK bits back via
                 // `target += tell` counts the low band twice.
-                let rate = self.bitrate_bps - hybrid_silk_rate;
-                ((rate as i64 * frame_size as i64 + (den >> 1) as i64) / den as i64) as i32
+                Some(self.bitrate_bps - hybrid_silk_rate)
             };
 
             // Filled above from the delayed timeline, planar, for every mode
@@ -2163,6 +2280,7 @@ impl OpusEncoder {
             if self.rc.tell() <= total_packet_bits {
                 self.celt_enc
                     .set_upsample(celt_upsample(self.sampling_rate));
+                self.celt_enc.set_stream_channels(self.stream_channels);
                 self.celt_enc.encode_with_budget(
                     celt_input,
                     frame_size,

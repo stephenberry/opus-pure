@@ -97,6 +97,17 @@
 //! catches the fine-energy form of it; the PVQ form changes no state the
 //! encoder keeps, so only these hashes guard it.
 //!
+//! All ten CELT and hybrid entries moved on 2026-11-29, when the CELT encoder
+//! learned the rate it was coding at. Under VBR it had taken both
+//! `effectiveBytes` and `equiv_rate` from the 1275-byte buffer rather than the
+//! target, so every analysis decision behaved as if the rate were 510 kb/s.
+//! It now derives them from the target and caps constrained VBR up front as
+//! `celt_encode_with_ec` does, follows libopus 1.6.1's `update_hf`, dynalloc,
+//! spreading (including hybrid's) and transient-flag rules, no longer forces
+//! intra energy coding on transients, and keeps the allocation trim's base at
+//! 5 by choice (see `alloc_trim_analysis`). Byte lengths are unchanged except
+//! the hybrid entries': mono 5 bytes smaller, stereo 38 bytes (1%) larger.
+//!
 //! Re-freeze with: `cargo test --release --test bitstream_stability -- --nocapture`
 
 mod common;
@@ -191,7 +202,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 64_000,
         content: "music",
         frame_ms: 20,
-        hash: 0xf460_5710_a4e4_f401,
+        hash: 0xd000_a5f7_da50_d2cd,
         len: 16100,
     },
     Frozen {
@@ -201,7 +212,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 96_000,
         content: "music",
         frame_ms: 20,
-        hash: 0x5409_9062_2d28_dbe6,
+        hash: 0x4e2f_9eb5_6da4_7c3c,
         len: 24100,
     },
     Frozen {
@@ -211,7 +222,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 128_000,
         content: "music",
         frame_ms: 20,
-        hash: 0x51ad_0c3b_4efc_76a4,
+        hash: 0x50c0_c47f_069b_e484,
         len: 32100,
     },
     Frozen {
@@ -221,7 +232,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 128_000,
         content: "music",
         frame_ms: 20,
-        hash: 0x99a3_db62_b06f_bd4f,
+        hash: 0x783f_6a28_f430_0a77,
         len: 32100,
     },
     Frozen {
@@ -231,7 +242,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 48_000,
         content: "music",
         frame_ms: 20,
-        hash: 0xe6a8_660c_5132_c125,
+        hash: 0x93db_3860_f129_e103,
         len: 12100,
     },
     // Durations past 20 ms, where a packet may hold more than one frame. The
@@ -256,7 +267,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 64_000,
         content: "music",
         frame_ms: 60,
-        hash: 0xf85a_841f_bd86_8035,
+        hash: 0xc07c_3bc4_9007_1512,
         len: 15807,
     },
     Frozen {
@@ -266,7 +277,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 64_000,
         content: "music",
         frame_ms: 100,
-        hash: 0xd0e6_552d_bf1c_ad2c,
+        hash: 0x45cc_9d74_3fbc_b1dc,
         len: 15940,
     },
     Frozen {
@@ -276,7 +287,7 @@ const FROZEN: &[Frozen] = &[
         bitrate: 96_000,
         content: "music",
         frame_ms: 120,
-        hash: 0xf6bd_d5d7_d860_e829,
+        hash: 0x06c9_36d6_9b0d_3751,
         len: 22976,
     },
     // Hybrid, mono and stereo. Added 2026-08-23: nothing in this table was
@@ -290,8 +301,8 @@ const FROZEN: &[Frozen] = &[
         bitrate: 20_000,
         content: "speech",
         frame_ms: 20,
-        hash: 0xb041_b110_172b_54d8,
-        len: 4055,
+        hash: 0xee07_8c46_9a76_3c87,
+        len: 4050,
     },
     Frozen {
         rate: 48_000,
@@ -300,8 +311,8 @@ const FROZEN: &[Frozen] = &[
         bitrate: 20_000,
         content: "speech",
         frame_ms: 20,
-        hash: 0x7418_e2b8_503c_1946,
-        len: 3991,
+        hash: 0x5fb8_51ba_a8a3_8a73,
+        len: 3981,
     },
 ];
 

@@ -51,6 +51,10 @@ fn roundtrip_stereo_as(
         c = c.signal_type(sig);
     }
     c.enc.force_bandwidth = force_bw;
+    // These tests are about how the image is coded, so it must be coded: at
+    // their lower rates the encoder would otherwise code the mono downmix, as
+    // libopus does. `automatic_mono_*` below covers that decision.
+    c.enc.force_channels = Some(2);
     let r = c.roundtrip(pcm);
     assert!(
         r.packets.iter().all(|p| packet_is_stereo(p)),
@@ -480,6 +484,176 @@ fn forty_millisecond_stereo_silk_codes_side_info_per_frame() {
         assert!(
             corr >= 0.95,
             "ch{c}: 40 ms output correlates only {corr:.4} with the 20 ms output"
+        );
+    }
+}
+
+/// A stereo input whose rate cannot pay for the image is coded as its mono
+/// downmix, as libopus does: at 24 kb/s a 2.5 ms frame's overhead leaves far
+/// too little for two channels. The decoder then plays the mix on both.
+#[test]
+fn automatic_mono_below_the_stereo_threshold() {
+    let rate = 48_000;
+    let src = decorrelated(rate, 1.0);
+    let short_frames = |bitrate, force| {
+        let mut c = Codec::new(rate, 2, Application::Audio)
+            .frame_samples(120)
+            .bitrate(bitrate)
+            .signal_type(Signal::Music);
+        c.enc.force_channels = force;
+        c.roundtrip(&src)
+    };
+
+    let low = short_frames(24_000, None);
+    assert!(
+        low.packets.iter().all(|p| !packet_is_stereo(p)),
+        "2.5 ms at 24 kb/s should code the downmix"
+    );
+    let (l, r) = (low.channel(0), low.channel(1));
+    assert_eq!(l, r, "a mono stream decodes to identical channels");
+
+    let high = short_frames(128_000, None);
+    assert!(
+        high.packets.iter().all(|p| packet_is_stereo(p)),
+        "2.5 ms at 128 kb/s can pay for the image"
+    );
+
+    let kept = short_frames(24_000, Some(2));
+    assert!(kept.packets.iter().all(|p| packet_is_stereo(p)));
+    let dropped = short_frames(128_000, Some(1));
+    assert!(dropped.packets.iter().all(|p| !packet_is_stereo(p)));
+}
+
+/// `force_channels` takes 1 or 2, and no more than the input has.
+#[test]
+fn force_channels_rejects_counts_the_input_cannot_supply() {
+    let pcm = vec![0.0f32; 960 * 2];
+    let mut out = vec![0u8; 1500];
+    for (channels, force, ok) in [
+        (2, 0, false),
+        (2, 3, false),
+        (1, 2, false),
+        (1, 1, true),
+        (2, 1, true),
+    ] {
+        let mut enc = opus_pure::OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+        enc.force_channels = Some(force);
+        let got = enc.encode(&pcm[..960 * channels], 960, &mut out);
+        assert_eq!(
+            got.is_ok(),
+            ok,
+            "{channels} channels, force_channels = Some({force})"
+        );
+    }
+}
+
+/// SILK turns mono over one extra stereo packet that fades the side channel
+/// out (libopus `toMono`), and turns stereo again at once. A stream that steps
+/// its rate across the threshold must show exactly that, and once back in
+/// stereo must code the image as well as a stream that never left it.
+#[test]
+fn silk_turns_mono_through_one_fading_stereo_packet() {
+    let rate = 16_000;
+    let frame = (rate / 50) as usize;
+    let segment = 25;
+    let n = frame * segment * 3;
+    let src = interleave(&[speech_like(rate, n), sine(rate, n, 300.0, 0.3)]);
+    let run = |low_rate: i32| {
+        let mut c = Codec::new(rate, 2, Application::Voip).signal_type(Signal::Voice);
+        let mut packets = Vec::new();
+        for (k, chunk) in src.chunks_exact(frame * 2).enumerate() {
+            c.enc.bitrate_bps = if (k / segment) % 2 == 1 {
+                low_rate
+            } else {
+                32_000
+            };
+            let mut pkt = vec![0u8; 1500];
+            let len = c.enc.encode(chunk, frame, &mut pkt).unwrap();
+            pkt.truncate(len);
+            packets.push(pkt);
+        }
+        let decoded = c.decode_all(&packets);
+        (packets, decoded)
+    };
+
+    let (packets, switched) = run(12_000);
+    assert!(packets.iter().all(|p| packet_mode(p) == "silk"));
+    let stereo: Vec<bool> = packets.iter().map(|p| packet_is_stereo(p)).collect();
+    let mut want = vec![true; segment + 1];
+    want.extend(std::iter::repeat_n(false, segment - 1));
+    want.extend(std::iter::repeat_n(true, segment));
+    assert_eq!(stereo, want, "stereo flags per packet");
+
+    let (_, steady) = run(32_000);
+    let tail = 2 * segment * frame + 5 * frame;
+    for ch in 0..2 {
+        let source = deinterleave(&src, 2, ch);
+        let corr = |decoded: &[f32]| {
+            aligned_correlation(
+                &deinterleave(decoded, 2, ch)[tail..],
+                &source[tail..],
+                frame,
+            )
+            .0
+        };
+        let (got, reference) = (corr(&switched), corr(&steady));
+        assert!(
+            got > reference - 0.03,
+            "ch{ch} after the return to stereo correlates {got:.3}, a stream that stayed \
+             stereo {reference:.3}"
+        );
+    }
+}
+
+/// CELT switches between stereo and the downmix at once, with no fade, and
+/// carries its band energies across the switch the way the decoder does. Once
+/// back in stereo it must code the image as well as a stream that never left.
+#[test]
+fn celt_returns_to_stereo_with_its_image() {
+    let rate = 48_000;
+    let frame = 120;
+    let segment = 200;
+    let n = frame * segment * 3;
+    let src = interleave(&[music_like(rate, n), sine(rate, n, 660.0, 0.3)]);
+    let run = |low_rate: i32| {
+        let mut c = Codec::new(rate, 2, Application::Audio)
+            .frame_samples(frame)
+            .signal_type(Signal::Music);
+        let mut packets = Vec::new();
+        for (k, chunk) in src.chunks_exact(frame * 2).enumerate() {
+            c.enc.bitrate_bps = if (k / segment) % 2 == 1 {
+                low_rate
+            } else {
+                128_000
+            };
+            let mut pkt = vec![0u8; 1500];
+            let len = c.enc.encode(chunk, frame, &mut pkt).unwrap();
+            pkt.truncate(len);
+            packets.push(pkt);
+        }
+        let decoded = c.decode_all(&packets);
+        (packets, decoded)
+    };
+
+    let (packets, switched) = run(24_000);
+    let stereo: Vec<bool> = packets.iter().map(|p| packet_is_stereo(p)).collect();
+    let mut want = vec![true; segment];
+    want.extend(std::iter::repeat_n(false, segment));
+    want.extend(std::iter::repeat_n(true, segment));
+    assert_eq!(stereo, want, "stereo flags per packet");
+
+    let (_, steady) = run(128_000);
+    let tail = 2 * segment * frame + 20 * frame;
+    for ch in 0..2 {
+        let source = deinterleave(&src, 2, ch);
+        let corr = |decoded: &[f32]| {
+            aligned_correlation(&deinterleave(decoded, 2, ch)[tail..], &source[tail..], 960).0
+        };
+        let (got, reference) = (corr(&switched), corr(&steady));
+        assert!(
+            got > reference - 0.01,
+            "ch{ch} after the return to stereo correlates {got:.4}, a stream that stayed \
+             stereo {reference:.4}"
         );
     }
 }
