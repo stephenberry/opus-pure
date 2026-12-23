@@ -1,5 +1,7 @@
 //! The Opus encoder.
 
+mod clip;
+
 use crate::analysis;
 use crate::celt::{self, CeltEncoder, bitrate_to_bits, bits_to_bitrate};
 use crate::config::{Application, Bandwidth, OpusMode, RateControl, Signal};
@@ -14,6 +16,10 @@ use crate::toc::{celt_endband_for_bandwidth, frame_rate_from_params, gen_toc};
 use crate::{Error, Result};
 
 /// An Opus encoder: PCM in, Opus packets out.
+///
+/// For a complete clip, [`encode_ogg`](Self::encode_ogg) and
+/// [`encode_caf`](Self::encode_caf) handle framing, encoder delay and
+/// end padding. For individual packets, use [`encode`](Self::encode).
 ///
 /// One encoder handles one stream, and carries state between packets, so the
 /// same instance has to be fed the whole stream in order. The settings below

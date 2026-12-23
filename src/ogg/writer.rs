@@ -15,11 +15,13 @@ const DEFAULT_PAGE_TARGET: usize = 4096;
 
 /// Writes Opus packets into an Ogg stream (RFC 7845).
 ///
-/// The two header pages are written by the constructor, so a stream is well
-/// formed from the first call. Audio packets accumulate into pages and are
-/// flushed on size; [`finish`](OggOpusWriter::finish) writes the trailing page
-/// with the end-of-stream flag and **must** be called — dropping the writer
-/// leaves the stream without its EOS page.
+/// For a complete PCM clip, [`OpusEncoder::encode_ogg`](crate::OpusEncoder::encode_ogg)
+/// handles the encoder delay, final granule and end-of-stream page.
+///
+/// This packet writer writes the two header pages on construction, then
+/// accumulates packets into pages. Call [`finish`](Self::finish) to write the
+/// end-of-stream page and report any I/O error. Dropping the writer only
+/// attempts a best-effort flush.
 ///
 /// ```no_run
 /// use opus_pure::{OggOpusWriter, OpusHead};
@@ -33,17 +35,12 @@ const DEFAULT_PAGE_TARGET: usize = 4096;
 ///
 /// # Ending the file where the audio ends
 ///
-/// Opus codes whole frames, so a clip that is not a whole number of frames long
-/// is padded with silence on the way in and decodes longer than it started.
-/// RFC 7845 §4.4 fixes that with an end-trim: the final granule position
-/// deliberately claims fewer samples than the packets carry, and a player stops
-/// there. [`write_packet_with_duration`](OggOpusWriter::write_packet_with_duration)
-/// is how this writer states it, and [`examples/encode.rs`][ex] works the
-/// arithmetic through. Without it a round trip comes back up to one frame long,
-/// with the encoder delay lost off the end instead — audible at the seam of a
-/// loop, and the reason the padding is worth getting right.
-///
-/// [ex]: https://github.com/stephenberry/opus-pure/blob/main/examples/encode.rs
+/// To retain the last samples still in the encoder, pad the input by the
+/// encoder's [`lookahead`](crate::OpusEncoder::lookahead) per channel, then
+/// round up to a whole packet. The final granule is the header's pre-skip
+/// plus the original audio length in 48 kHz samples (RFC 7845 §4.4).
+/// Write the last packet with [`write_packet_with_duration`](Self::write_packet_with_duration),
+/// passing the difference between that granule and [`granule`](Self::granule).
 pub struct OggOpusWriter<W: Write> {
     /// `None` only after `finish` has taken it.
     sink: Option<W>,
@@ -317,7 +314,7 @@ impl<W: Write> OggOpusWriter<W> {
             None => return Err(Error::Internal("ogg writer used after finish")),
         }
 
-        self.sequence += 1;
+        self.sequence = self.sequence.wrapping_add(1);
         self.segments.clear();
         self.payload.clear();
         self.page_granule = None;

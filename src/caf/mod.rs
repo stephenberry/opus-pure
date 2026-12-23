@@ -63,16 +63,9 @@
 //! }
 //! #
 //! # // A file to convert: one second of silence, encoded and written as CAF.
-//! # use opus_pure::{Application, CafOpusWriter, MAX_PACKET_BYTES, OpusEncoder, OpusHead};
+//! # use opus_pure::{Application, OpusEncoder};
 //! # let mut encoder = OpusEncoder::new(48_000, 1, Application::Voip)?;
-//! # let head = OpusHead::for_encoder(&encoder, 48_000);
-//! # let mut caf = CafOpusWriter::new(std::io::Cursor::new(Vec::new()), head)?;
-//! # let mut packet = vec![0u8; MAX_PACKET_BYTES];
-//! # for _ in 0..50 {
-//! #     let n = encoder.encode(&[0.0f32; 960], 960, &mut packet)?;
-//! #     caf.write_packet(&packet[..n])?;
-//! # }
-//! # let caf = caf.finish()?.into_inner();
+//! # let caf = encoder.encode_caf(&[0.0; 48_000], std::io::Cursor::new(Vec::new()))?.into_inner();
 //! # let ogg = caf_to_ogg(std::io::Cursor::new(caf), Vec::new())?;
 //! # assert_eq!(&ogg[..4], b"OggS");
 //! # Ok::<(), opus_pure::Error>(())
