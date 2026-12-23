@@ -37,89 +37,24 @@ Every fallible call returns `opus_pure::Result<T>`, an alias for `Result<T, opus
 ### Encode PCM to an `.opus` file
 
 ```rust
-use opus_pure::{Application, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead, Result};
+use opus_pure::{Application, OpusEncoder, Result};
 
-/// Write interleaved f32 samples to a playable `.opus` file.
 fn encode_to_file(pcm: &[f32], rate: i32, channels: usize, path: &str) -> Result<()> {
-    let frame = (rate / 50) as usize;                 // 20 ms per packet
-
     let mut encoder = OpusEncoder::new(rate, channels, Application::Audio)?;
     encoder.bitrate_bps = 96_000;
-
-    // `for_encoder` takes the header's pre-skip from this encoder's real delay
-    // rather than from a constant, so a player trims exactly the right amount.
-    let head = OpusHead::for_encoder(&encoder, rate as u32);
     let file = std::fs::File::create(path)?;
-    let mut writer = OggOpusWriter::new(std::io::BufWriter::new(file), head)?;
-
-    let mut packet = vec![0u8; MAX_PACKET_BYTES];
-    for block in pcm.chunks_exact(frame * channels) {
-        let n = encoder.encode(block, frame, &mut packet)?;
-        writer.write_packet(&packet[..n])?;      // duration read from the packet
-    }
-    writer.finish()?;                            // writes the end-of-stream page
+    encoder.encode_ogg(pcm, std::io::BufWriter::new(file))?;
     Ok(())
 }
 ```
 
-`finish` must be called. Dropping the writer flushes on a best-effort basis but cannot report an I/O failure.
-
-`chunks_exact` drops a trailing partial frame, so this writes a whole number of frames and loses whatever is left over. That is fine for a stream and not fine for a file. See [Ending the file exactly](#ending-the-file-exactly).
+For an in-memory file, use `let bytes = encoder.encode_ogg(pcm, Vec::new())?;`. Each call starts a fresh stream with the current settings, writes the end-of-stream page and returns the flushed sink. Use `encode_ogg_s16` for 16-bit PCM or `encode_ogg_with_tags` to add comments as in [the encoder example](examples/encode.rs).
 
 ### Ending the file exactly
 
-Opus codes whole frames and runs a few milliseconds behind its input, so a file needs two things to come back as the audio that went into it. Both are in [`examples/encode.rs`](examples/encode.rs); this is the arithmetic on its own.
+Opus processes whole frames and delays its output by a few milliseconds. Even if the input ends on a frame boundary, the encoder still holds the last few milliseconds of audio. `encode_ogg` flushes that audio with silence and records the exact end in the final page's granule position. With [`Trim`](https://docs.rs/opus-pure/latest/opus_pure/struct.Trim.html) on playback, a loop of 48,137 samples per channel comes back as 48,137 samples per channel at the same rate.
 
-```rust
-use opus_pure::{Application, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead, Result};
-
-/// Write `pcm` so that decoding it returns exactly these samples — no padding
-/// on the end, and none of the tail missing.
-fn encode_gapless(pcm: &[f32], rate: i32, channels: usize, path: &str) -> Result<()> {
-    let frame = (rate / 50) as usize;
-    let mut encoder = OpusEncoder::new(rate, channels, Application::Audio)?;
-    let head = OpusHead::for_encoder(&encoder, rate as u32);
-
-    // Every Opus rate divides 48 kHz, so these conversions are exact.
-    let ticks = 48_000 / rate as usize;   // granule ticks per encoder-rate sample
-    let total = pcm.len() / channels;     // sample frames of real audio
-
-    // 1. The encoder is `pre_skip` samples behind, so its last samples are still
-    //    inside it when the input runs out. Feeding that much extra silence is
-    //    what flushes them; then round up, since Opus has no partial frames.
-    let frames = (total + (head.pre_skip as usize).div_ceil(ticks)).div_ceil(frame);
-    // 2. That padding decodes as real output, so the file has to say where the
-    //    audio stopped: the final granule is the pre-skip plus the audio and
-    //    nothing else (RFC 7845 §4.4). The last packet carries the difference
-    //    between that and what the writer has counted so far.
-    let final_granule = u64::from(head.pre_skip) + (total * ticks) as u64;
-
-    let file = std::fs::File::create(path)?;
-    let mut writer = OggOpusWriter::new(std::io::BufWriter::new(file), head)?;
-    let mut packet = vec![0u8; MAX_PACKET_BYTES];
-    let per_frame = frame * channels;
-    let mut block = vec![0.0f32; per_frame];
-
-    for i in 0..frames {
-        let start = (i * per_frame).min(pcm.len());
-        let end = (start + per_frame).min(pcm.len());
-        block[..end - start].copy_from_slice(&pcm[start..end]);
-        block[end - start..].fill(0.0);         // silence past the audio
-
-        let n = encoder.encode(&block, frame, &mut packet)?;
-        if i + 1 == frames {
-            let duration = final_granule - writer.granule() as u64;
-            writer.write_packet_with_duration(&packet[..n], duration as u32)?;
-        } else {
-            writer.write_packet(&packet[..n])?;
-        }
-    }
-    writer.finish()?;
-    Ok(())
-}
-```
-
-`write_packet_with_duration` is the only reason to state a duration by hand; `write_packet` reads the right one out of every other packet. Skip the end-trim and the file plays up to a frame of padding past its own end — inaudible once, an audible gap at every seam of a loop. Skip the extra silence and the last few milliseconds of the audio never leave the encoder.
+For packet-level control, build the header with `OpusHead::for_encoder` and feed the encoder at least `encoder.lookahead()` extra samples per channel, rounding up to a whole packet. The target final granule is `pre_skip + samples_per_channel * (48_000 / rate)`. Use `OggOpusWriter::write_packet` until the last packet, then pass the difference between that target and `writer.granule()` to `write_packet_with_duration`. Call `finish` to report any final write or flush error.
 
 ### Read one back
 
@@ -129,7 +64,7 @@ use opus_pure::{MAX_PACKET_SAMPLES, OggOpusReader, Result, Trim};
 /// Decode an `.opus` file to interleaved f32 at `rate` (8/12/16/24/48 kHz).
 fn decode_from_file(path: &str, rate: i32) -> Result<(Vec<f32>, usize)> {
     let file = std::fs::File::open(path)?;
-    let mut reader = OggOpusReader::new(std::io::BufReader::new(file))?;
+    let mut reader = OggOpusReader::new_strict(std::io::BufReader::new(file))?;
     let channels = reader.head().channel_count as usize;
 
     // `decoder` carries the channel count and the header's output gain, which
@@ -153,7 +88,7 @@ fn decode_from_file(path: &str, rate: i32) -> Result<(Vec<f32>, usize)> {
 }
 ```
 
-A decoded Opus stream is longer than the audio that went into it at both ends, and dropping either correction is silent. [`Trim`](https://docs.rs/opus-pure/latest/opus_pure/struct.Trim.html) applies both: the pre-skip at the front (RFC 7845 §4.2, the encoder's algorithmic delay) and the end-trim at the back (§4.4, a final granule position deliberately short of the audio). Every file `opusenc` writes carries an end-trim, and so does every file the recipe above writes.
+For a finished file, `OggOpusReader::new_strict` checks page continuity and requires an end-of-stream page. The checks run as you read, so consume the stream through the end. A page removed in transit can leave every remaining checksum intact. For live input that may stop on any page boundary or need resynchronisation, use `OggOpusReader::new`. Both readers report checksum failures and incomplete pages as errors.
 
 ### Playing it back a buffer at a time
 
@@ -180,7 +115,7 @@ struct Playback<R: Read> {
 
 impl<R: Read> Playback<R> {
     fn new(source: R, rate: i32) -> Result<Self> {
-        let reader = OggOpusReader::new(source)?;
+        let reader = OggOpusReader::new_strict(source)?;
         let channels = reader.head().channel_count as usize;
         Ok(Self {
             decoder: reader.head().decoder(rate)?,
@@ -221,6 +156,8 @@ impl<R: Read> Playback<R> {
 }
 ```
 
+A short successful read signals the end of the file. Propagate a read or decode error to the caller so a looping player can distinguish a damaged file from a completed pass.
+
 Nothing is staged in between: the decode buffer is the staging buffer, and each sample is written once, straight into the device's buffer. Nothing is allocated either, once the stream's largest page and packet have been through: `read_packet_into` reuses the kept packet, which matters on an audio thread, where an allocation can take a lock. To loop over a source that can seek (`R: Read + Seek`), call `reader.rewind()` at the end of the stream, give the decoder a `reset_state()` and the `Trim` a fresh instance; none of the three allocates, so a loop that has played through once allocates nothing on later passes.
 
 ### Raw packets, without the container
@@ -256,7 +193,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Apple's container: `.caf`
 
-Apple's audio frameworks encode and decode Opus natively, but only inside Core Audio Format files: `AVAudioRecorder` asked for Opus writes a `.caf`, and `AVAudioPlayer` will not open an Ogg `.opus`. Almost everywhere else it is the reverse. The packets inside are the same, so crossing that line is a change of framing rather than a re-encode, and [`CafOpusReader`](https://docs.rs/opus-pure/latest/opus_pure/struct.CafOpusReader.html) and [`CafOpusWriter`](https://docs.rs/opus-pure/latest/opus_pure/struct.CafOpusWriter.html) present the Ogg pair's API over a `.caf`. Every recipe above works with the type changed — including the gapless one, since CAF's priming and remainder frames are RFC 7845's pre-skip and end-trim under other names — and this is the whole of a conversion in either direction:
+Apple's audio frameworks encode and decode Opus natively, but only inside Core Audio Format files: `AVAudioRecorder` asked for Opus writes a `.caf`, and `AVAudioPlayer` will not open an Ogg `.opus`. Almost everywhere else it is the reverse. The packets inside are the same, so crossing that line is a change of framing rather than a re-encode, and [`CafOpusReader`](https://docs.rs/opus-pure/latest/opus_pure/struct.CafOpusReader.html) and [`CafOpusWriter`](https://docs.rs/opus-pure/latest/opus_pure/struct.CafOpusWriter.html) present the Ogg pair's API over a `.caf`. For a complete clip use `encoder.encode_caf(pcm, sink)` or `encoder.encode_caf_s16(pcm, sink)` with a seekable sink. CAF records the same delay and end padding as priming and remainder frames. To convert an existing recording, copy its packets directly.
 
 ```rust
 use opus_pure::{CafOpusReader, OggOpusWriter, Result};

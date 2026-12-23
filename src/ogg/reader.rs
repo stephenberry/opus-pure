@@ -76,8 +76,9 @@ impl OggPacket {
 /// [`tags`](Self::tags) are available immediately and
 /// [`read_packet`](Self::read_packet) yields audio from the first call.
 ///
-/// Pages failing their CRC are an error rather than a silent skip: a truncated
-/// or corrupt file should not decode as if it were fine.
+/// A failed page CRC is always an error. [`new`](Self::new) accepts a source
+/// that stops between pages. Use [`new_strict`](Self::new_strict) for a file
+/// that must have a continuous page sequence and an explicit end.
 ///
 /// ```no_run
 /// use opus_pure::OggOpusReader;
@@ -151,12 +152,16 @@ pub struct OggOpusReader<R: Read> {
     saw_eos: bool,
     /// The source returned EOF.
     exhausted: bool,
+    /// In strict mode every page must carry this sequence number.
+    next_sequence: Option<u32>,
     /// Where in the source the first audio page starts, which is where
     /// [`rewind`](Self::rewind) goes back to.
     audio_start: u64,
     /// `saw_eos` as it stood there: set when the header pages ended the
     /// stream, so a rewind does not read on past its end.
     audio_start_eos: bool,
+    /// Expected page number at the rewind point, after all header pages.
+    audio_start_sequence: Option<u32>,
 }
 
 /// Shows where the reader has got to in the stream.
@@ -183,7 +188,28 @@ impl<R: Read> OggOpusReader<R> {
     /// Refuses a stream whose comment header does not finish its page: RFC
     /// 7845 §3 requires the audio to start on a page of its own, and
     /// libopusfile refuses the same streams.
+    ///
+    /// This permits resynchronisation and EOF between pages. For a completed
+    /// file, see [`new_strict`](Self::new_strict).
     pub fn new(source: R) -> Result<Self> {
+        Self::open(source, None)
+    }
+
+    /// Read a file whose pages must be contiguous from beginning to end.
+    ///
+    /// The first page must carry the beginning-of-stream flag and sequence
+    /// number zero. Subsequent pages must follow in order without intervening
+    /// bytes. EOF before an end-of-stream page is an [`Error::InvalidStream`],
+    /// even if the last available packet was complete.
+    ///
+    /// Checks run as pages are read. Read through the end to check the entire
+    /// logical stream. These extra checks cover page continuity. Decoding
+    /// the packets and checking the audio length are separate steps.
+    pub fn new_strict(source: R) -> Result<Self> {
+        Self::open(source, Some(0))
+    }
+
+    fn open(source: R, next_sequence: Option<u32>) -> Result<Self> {
         let mut r = OggOpusReader {
             source: Counted {
                 inner: source,
@@ -199,8 +225,10 @@ impl<R: Read> OggOpusReader<R> {
             last_is_eos: false,
             saw_eos: false,
             exhausted: false,
+            next_sequence,
             audio_start: 0,
             audio_start_eos: false,
+            audio_start_sequence: None,
         };
 
         let first = r
@@ -223,6 +251,7 @@ impl<R: Read> OggOpusReader<R> {
         }
         r.audio_start = r.source.position;
         r.audio_start_eos = r.saw_eos;
+        r.audio_start_sequence = r.next_sequence;
 
         Ok(r)
     }
@@ -336,6 +365,9 @@ impl<R: Read> OggOpusReader<R> {
                         "stream ends in the middle of a packet",
                     ));
                 }
+                if self.exhausted && self.next_sequence.is_some() {
+                    return Err(Error::InvalidStream("missing Ogg end-of-stream page"));
+                }
                 return Ok(None);
             }
             self.read_page()?;
@@ -364,6 +396,7 @@ impl<R: Read> OggOpusReader<R> {
         self.taken = 0;
         self.last_is_eos = false;
 
+        let first_page = self.source.position == 0;
         let Some(raw) = self.read_page_header()? else {
             self.exhausted = true;
             return Ok(());
@@ -392,6 +425,20 @@ impl<R: Read> OggOpusReader<R> {
         if !verify_crc(&raw, segments, &self.packets[base..], header.crc) {
             self.packets.truncate(base);
             return Err(Error::InvalidStream("page CRC mismatch"));
+        }
+
+        if let Some(expected) = self.next_sequence {
+            if header.is_bos() != first_page {
+                self.packets.truncate(base);
+                return Err(Error::InvalidStream(
+                    "misplaced or missing Ogg beginning-of-stream flag",
+                ));
+            }
+            if header.sequence != expected {
+                self.packets.truncate(base);
+                return Err(Error::InvalidStream("discontinuous Ogg page sequence"));
+            }
+            self.next_sequence = Some(expected.wrapping_add(1));
         }
 
         if header.is_bos() {
@@ -450,7 +497,8 @@ impl<R: Read> OggOpusReader<R> {
             }
             _ => {}
         }
-        if &buf[0..4] == CAPTURE_PATTERN {
+        // In strict mode let PageHeader::parse report a bad capture pattern.
+        if self.next_sequence.is_some() || &buf[0..4] == CAPTURE_PATTERN {
             return Ok(Some(buf));
         }
 
@@ -503,6 +551,7 @@ impl<R: Read + Seek> OggOpusReader<R> {
         self.taken = 0;
         self.last_is_eos = false;
         self.saw_eos = self.audio_start_eos;
+        self.next_sequence = self.audio_start_sequence;
         self.exhausted = false;
         Ok(())
     }

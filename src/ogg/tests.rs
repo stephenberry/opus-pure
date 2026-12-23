@@ -589,3 +589,102 @@ fn a_failed_rewind_leaves_the_reader_where_it_was() {
     }
     assert_eq!(rest, want[3..]);
 }
+
+/// Losing a whole page leaves every surviving CRC intact. The reusable packet
+/// must stay untouched on errors, and rewind must restore the sequence check.
+#[test]
+fn strict_reader_detects_missing_middle_and_final_pages() {
+    let mut writer = OggOpusWriter::new(Vec::new(), OpusHead::new(1, 48_000).unwrap()).unwrap();
+    writer.set_page_target(1);
+    for i in 1..=3 {
+        writer.write_packet_with_duration(&[i; 16], 960).unwrap();
+    }
+    let file = writer.finish().unwrap();
+    let pages: Vec<_> = file
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == CAPTURE_PATTERN).then_some(i))
+        .collect();
+    assert_eq!(pages.len(), 5);
+
+    for (cut, count, message) in [
+        (pages[3]..pages[4], 1, "discontinuous Ogg page sequence"),
+        (pages[4]..file.len(), 2, "missing Ogg end-of-stream page"),
+        (pages[2]..file.len(), 0, "missing Ogg end-of-stream page"),
+    ] {
+        let mut bytes = file.clone();
+        bytes.drain(cut);
+        let mut reader = OggOpusReader::new_strict(std::io::Cursor::new(&bytes)).unwrap();
+        let mut packet = OggPacket::default();
+        for i in 1..=count {
+            assert!(reader.read_packet_into(&mut packet).unwrap());
+            assert_eq!(packet.data, [i; 16]);
+        }
+        let before = packet.clone();
+        assert!(matches!(reader.read_packet_into(&mut packet),
+            Err(Error::InvalidStream(reason)) if reason == message));
+        assert_eq!(packet, before);
+        reader.rewind().unwrap();
+        let mut iter = reader.packets();
+        assert!(matches!(
+            iter.nth(count as usize),
+            Some(Err(Error::InvalidStream(_)))
+        ));
+        assert!(iter.next().is_none());
+    }
+}
+
+#[test]
+fn strict_reader_checks_page_boundaries_and_beginning_of_stream() {
+    use super::page::{HeaderType, lacing_values, write_page};
+    let head = OpusHead::new(1, 48_000).unwrap().to_packet();
+    let tags = OpusTags::new().to_packet();
+    let make = |first_flags, sequence, garbage: &[u8], second_flags| {
+        let mut file = Vec::new();
+        let lacing: Vec<_> = lacing_values(head.len()).collect();
+        write_page(first_flags, 0, 7, sequence, &lacing, &head, &mut file);
+        file.extend_from_slice(garbage);
+        let lacing: Vec<_> = lacing_values(tags.len()).collect();
+        write_page(
+            second_flags | HeaderType::EOS,
+            0,
+            7,
+            sequence + 1,
+            &lacing,
+            &tags,
+            &mut file,
+        );
+        file
+    };
+    for file in [
+        make(0, 0, &[], 0),
+        make(HeaderType::BOS, 1, &[], 0),
+        make(HeaderType::BOS, 0, &[0], 0),
+        make(HeaderType::BOS, 0, &[], HeaderType::BOS),
+    ] {
+        assert!(matches!(
+            OggOpusReader::new_strict(&file[..]),
+            Err(Error::InvalidStream(_))
+        ));
+    }
+    let file = make(HeaderType::BOS, 0, &[], 0);
+    let mut reader = OggOpusReader::new_strict(&file[..]).unwrap();
+    assert!(reader.read_packet().unwrap().is_none());
+}
+
+#[test]
+fn strict_rewind_replays_continued_pages_and_empty_streams() {
+    let mut tags = OpusTags::new();
+    tags.push("COMMENT", &"x".repeat(70_000)).unwrap();
+    for bytes in [
+        varied_stream(),
+        mux(OpusHead::new(1, 48_000).unwrap(), tags, &[(vec![1], 960)]),
+        mux(OpusHead::new(1, 48_000).unwrap(), OpusTags::new(), &[]),
+    ] {
+        let expected = demux(&bytes).2;
+        let mut r = OggOpusReader::new_strict(std::io::Cursor::new(&bytes[..])).unwrap();
+        assert_eq!(all_packets(&mut r), expected);
+        r.rewind().unwrap();
+        assert_eq!(all_packets(&mut r), expected);
+    }
+}

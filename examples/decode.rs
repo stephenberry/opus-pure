@@ -25,7 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let file = std::fs::File::open(&args[1])?;
-    let mut reader = OggOpusReader::new(std::io::BufReader::new(file))?;
+    // A finished file must have its final page. A live source can use
+    // OggOpusReader::new to allow EOF at any page boundary.
+    let mut reader = OggOpusReader::new_strict(std::io::BufReader::new(file))?;
     let head = reader.head().clone();
     let channels = head.channel_count as usize;
 

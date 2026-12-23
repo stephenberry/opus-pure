@@ -9,31 +9,19 @@
 //! # Encoding to an `.opus` file
 //!
 //! ```
-//! use opus_pure::{Application, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead};
+//! use opus_pure::{Application, OpusEncoder};
 //!
-//! let (rate, channels, frame) = (48_000, 2, 960); // 20 ms stereo
-//! let pcm = vec![0.0f32; frame * channels * 50];  // one second of silence
-//!
-//! let mut encoder = OpusEncoder::new(rate, channels, Application::Audio)?;
+//! let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio)?;
 //! encoder.bitrate_bps = 96_000;
-//!
-//! // The header takes its pre-skip from the encoder's own delay rather than a
-//! // constant, which is what makes it right for every `Application`.
-//! let head = OpusHead::for_encoder(&encoder, rate as u32);
-//! let mut writer = OggOpusWriter::new(Vec::new(), head)?;
-//! let mut packet = vec![0u8; MAX_PACKET_BYTES];
-//! for block in pcm.chunks_exact(frame * channels) {
-//!     let n = encoder.encode(block, frame, &mut packet)?;
-//!     writer.write_packet(&packet[..n])?;
-//! }
-//! let file: Vec<u8> = writer.finish()?;
+//! let pcm = vec![0.0f32; 48_137 * 2]; // stereo, ending partway through a packet
+//! let file = encoder.encode_ogg(&pcm, Vec::new())?;
 //! assert_eq!(&file[..4], b"OggS");
 //! # Ok::<(), opus_pure::Error>(())
 //! ```
 //!
-//! [`finish`](OggOpusWriter::finish) writes the end-of-stream page and must be
-//! called; dropping the writer flushes on a best-effort basis but cannot report
-//! an I/O failure.
+//! [`OpusEncoder::encode_ogg`] writes a complete stream to any [`Write`](std::io::Write)
+//! sink. It preserves the exact length of the clip, including a partial final
+//! frame. Use [`OpusEncoder::encode_ogg_s16`] for 16-bit input.
 //!
 //! # Integer PCM
 //!
@@ -64,19 +52,11 @@
 //! # Decoding one back
 //!
 //! ```
-//! use opus_pure::{Application, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader,
-//!                OggOpusWriter, OpusEncoder, OpusHead, Trim};
-//! # let (rate, channels, frame) = (48_000, 2, 960);
-//! # let pcm = vec![0.0f32; frame * channels * 50];
-//! # let mut encoder = OpusEncoder::new(rate, channels, Application::Audio)?;
-//! # let mut writer = OggOpusWriter::new(Vec::new(), OpusHead::for_encoder(&encoder, 48_000))?;
-//! # let mut packet = vec![0u8; MAX_PACKET_BYTES];
-//! # for block in pcm.chunks_exact(frame * channels) {
-//! #     let n = encoder.encode(block, frame, &mut packet)?;
-//! #     writer.write_packet(&packet[..n])?;
-//! # }
-//! # let file: Vec<u8> = writer.finish()?;
-//! let mut reader = OggOpusReader::new(std::io::Cursor::new(&file))?;
+//! use opus_pure::{MAX_PACKET_SAMPLES, OggOpusReader, Trim};
+//! # use opus_pure::{Application, OpusEncoder};
+//! # let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio)?;
+//! # let file = encoder.encode_ogg(&vec![0.0; 48_137 * 2], Vec::new())?;
+//! let mut reader = OggOpusReader::new_strict(&file[..])?;
 //! let head = reader.head().clone();
 //! let channels = head.channel_count as usize;
 //!
@@ -92,40 +72,28 @@
 //!     let n = decoder.decode(&packet.data, MAX_PACKET_SAMPLES, &mut block)?;
 //!     out.extend_from_slice(trim.keep(&packet, &block[..n * channels]));
 //! }
-//! // One second in, one second back, less the encoder delay that the stream
-//! // above never flushed — see below.
-//! assert_eq!(trim.samples_emitted(), 48_000 - u64::from(head.pre_skip));
+//! assert_eq!(trim.samples_emitted(), 48_137);
 //! # Ok::<(), opus_pure::Error>(())
 //! ```
 //!
 //! # Where a stream begins and ends
 //!
-//! A decoded Opus stream is longer than the audio that went into it at both
-//! ends, and RFC 7845 gives both corrections: the [`pre_skip`](OpusHead::pre_skip)
-//! at the front (§4.2, the encoder's algorithmic delay) and an end-trim at the
-//! back (§4.4, a final granule position deliberately short of what the packets
-//! decode to). [`Trim`] applies the pair, which is worth reaching for even
-//! though it is ten lines: the first correction is conspicuous when it is
-//! missing and the second is silent, and every file `opusenc` writes carries
-//! one.
+//! [`OpusEncoder::encode_ogg`] sets the header's [`pre_skip`](OpusHead::pre_skip)
+//! from the encoder's delay, flushes the delayed samples and records the
+//! exact end in the last page's granule position. [`Trim`] applies both
+//! corrections on playback (RFC 7845 §4.2 and §4.4). For packet-level
+//! control, see [`OggOpusWriter`].
 //!
-//! Writing them is the same job in reverse, and it is not automatic:
-//! [`OggOpusWriter`] documents the tail arithmetic, and
-//! [`write_packet_with_duration`](OggOpusWriter::write_packet_with_duration) is
-//! what states the end-trim. The example above writes a whole number of frames
-//! and no end-trim, so it comes back one encoder delay short — which is what
-//! that arithmetic exists to fix.
-//!
-//! Build the header with [`OpusHead::for_encoder`] and the pre-skip is measured
-//! from the encoder rather than assumed; [`OpusHead::new`] uses the conventional
-//! 312, which is four milliseconds too many for
-//! [`Application::RestrictedLowDelay`].
+//! [`OggOpusReader::new_strict`] checks page continuity as you read and
+//! reports a missing final page as an error. [`OggOpusReader::new`] permits
+//! resynchronisation and streams that stop between pages.
 //!
 //! # Apple's container
 //!
 //! Apple's audio frameworks record and play Opus only inside Core Audio Format
 //! files, which little outside Apple's platforms reads; everything else uses
 //! Ogg, which those frameworks do not. The packets are the same either way.
+//! [`OpusEncoder::encode_caf`] writes a complete clip to a seekable sink.
 //! [`CafOpusReader`] and [`CafOpusWriter`] present the Ogg pair's API over a
 //! `.caf` file, and the [`caf`] module shows the ten-line loop that moves a
 //! recording from one container to the other without decoding it.

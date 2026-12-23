@@ -6,19 +6,12 @@
 //! exercises the pair of them together, because each one is invisible on its
 //! own: a stream that keeps its padding still sounds right played once, and a
 //! stream that loses its tail still has a plausible length.
-//!
-//! `encode_gapless` and `decode_trimmed` below are `examples/encode.rs` and
-//! `examples/decode.rs` reduced to their arithmetic. They are a transcription,
-//! not the same code — an example has a `main` and cannot be linked — so this
-//! pins the recipe's *behaviour* and not the examples themselves. Changing the
-//! documented recipe means changing it in both places; what this guarantees is
-//! that the recipe, as written here, is right.
 
 mod common;
 use common::*;
 use opus_pure::{
-    Application, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader, OggOpusWriter, OpusEncoder,
-    OpusHead, Trim, packet,
+    Application, Error, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader, OpusEncoder, OpusHead,
+    OpusTags, Trim, packet,
 };
 
 /// Rate, channels, bitrate.
@@ -27,51 +20,20 @@ const CASES: &[(i32, usize, i32)] = &[
     (48_000, 2, 128_000),
     (24_000, 2, 48_000),
     (16_000, 1, 24_000),
+    (12_000, 1, 20_000),
     (8_000, 1, 16_000),
 ];
 
-/// Encode interleaved `pcm` into a complete Ogg Opus stream, ending the file
-/// where the audio ends. Mirrors `examples/encode.rs`.
 fn encode_gapless(rate: i32, channels: usize, bitrate: i32, pcm: &[f32]) -> Vec<u8> {
-    let frame = (rate / 50) as usize;
     let mut encoder = OpusEncoder::new(rate, channels, Application::Audio).unwrap();
     encoder.bitrate_bps = bitrate;
-    let head = OpusHead::for_encoder(&encoder, rate as u32);
-
-    let ticks = 48_000 / rate as usize;
-    let total = pcm.len() / channels;
-    // Pad past the audio by the encoder's own delay, or its last `pre_skip`
-    // samples never come out; then round up to a whole frame.
-    let frames = (total + (head.pre_skip as usize).div_ceil(ticks)).div_ceil(frame);
-    let final_granule = u64::from(head.pre_skip) + (total * ticks) as u64;
-
-    let mut w = OggOpusWriter::new(Vec::new(), head).unwrap();
-    let mut packet = vec![0u8; MAX_PACKET_BYTES];
-    let per_frame = frame * channels;
-    let mut block = vec![0.0f32; per_frame];
-
-    for i in 0..frames {
-        let start = (i * per_frame).min(pcm.len());
-        let end = (start + per_frame).min(pcm.len());
-        block[..end - start].copy_from_slice(&pcm[start..end]);
-        block[end - start..].fill(0.0);
-
-        let n = encoder.encode(&block, frame, &mut packet).unwrap();
-        if i + 1 == frames {
-            let duration = final_granule - w.granule() as u64;
-            w.write_packet_with_duration(&packet[..n], duration as u32)
-                .unwrap();
-        } else {
-            w.write_packet(&packet[..n]).unwrap();
-        }
-    }
-    w.finish().unwrap()
+    encoder.encode_ogg(pcm, Vec::new()).unwrap()
 }
 
 /// Decode a stream to interleaved PCM with both trims applied. Mirrors
 /// `examples/decode.rs`.
 fn decode_trimmed(bytes: &[u8], rate: i32) -> Vec<f32> {
-    let mut reader = OggOpusReader::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut reader = OggOpusReader::new_strict(std::io::Cursor::new(bytes)).unwrap();
     let head = reader.head().clone();
     let channels = head.channel_count as usize;
     let mut decoder = head.decoder(rate).unwrap();
@@ -195,7 +157,7 @@ fn the_final_granule_claims_the_audio_and_no_more() {
             let src = source(rate, channels, total);
             let file = encode_gapless(rate, channels, bitrate, &src);
 
-            let mut r = OggOpusReader::new(std::io::Cursor::new(&file)).unwrap();
+            let mut r = OggOpusReader::new_strict(std::io::Cursor::new(&file)).unwrap();
             let pre_skip = i64::from(r.head().pre_skip);
             let (mut decodable, mut final_granule) = (0i64, -1i64);
             while let Some(p) = r.read_packet().unwrap() {
@@ -213,12 +175,8 @@ fn the_final_granule_claims_the_audio_and_no_more() {
                 "{label}: granule promises {} samples the packets do not carry",
                 final_granule - decodable
             );
-            // The trim is real: a clip that is not a whole number of frames
-            // long must claim less than it decodes to.
-            let frame_48k = 960i64;
-            if (total * (48_000 / rate as usize)) as i64 % frame_48k != 0 {
-                assert!(decodable > final_granule, "{label}: nothing was trimmed");
-            }
+            // A full packet of padding would mean we flushed once too often.
+            assert!(decodable - final_granule < 960, "{label}: excess padding");
         }
     }
 }
@@ -235,7 +193,7 @@ fn ignoring_the_end_trim_leaves_padding_behind() {
     let file = encode_gapless(rate, channels, 96_000, &src);
 
     // Pre-skip only, the way the recipe read before `Trim` existed.
-    let mut r = OggOpusReader::new(std::io::Cursor::new(&file)).unwrap();
+    let mut r = OggOpusReader::new_strict(std::io::Cursor::new(&file)).unwrap();
     let head = r.head().clone();
     let mut d = head.decoder(rate).unwrap();
     let mut block = vec![0.0f32; MAX_PACKET_SAMPLES * channels];
@@ -254,4 +212,153 @@ fn ignoring_the_end_trim_leaves_padding_behind() {
         "expected under one frame of padding, got {extra} samples"
     );
     assert_eq!(decode_trimmed(&file, rate).len() / channels, total);
+}
+
+/// When the input plus delay fills a packet exactly, one more sample needs
+/// a second packet and one fewer needs a one-sample end trim.
+#[test]
+fn short_clips_straddle_the_delay_boundary_at_every_rate() {
+    for rate in [8_000, 12_000, 16_000, 24_000, 48_000] {
+        for channels in [1, 2] {
+            for application in [
+                Application::Audio,
+                Application::Voip,
+                Application::RestrictedLowDelay,
+            ] {
+                let mut encoder = OpusEncoder::new(rate, channels, application).unwrap();
+                let head = OpusHead::for_encoder(&encoder, rate as u32);
+                let frame = rate as usize / 50;
+                let edge = frame - encoder.lookahead();
+                for len in [0, 1, edge - 1, edge, edge + 1, frame - 1, frame, frame + 1] {
+                    let pcm = vec![0.0; len * channels];
+                    let file = encoder.encode_ogg(&pcm, Vec::new()).unwrap();
+                    let mut reader = OggOpusReader::new_strict(&file[..]).unwrap();
+                    assert_eq!(reader.head(), &head);
+                    let packets = reader
+                        .packets()
+                        .collect::<opus_pure::Result<Vec<_>>>()
+                        .unwrap();
+                    let last = packets.last().unwrap();
+                    assert!(last.end_of_stream);
+                    let expected = u64::from(head.pre_skip) + len as u64 * 48_000 / rate as u64;
+                    assert_eq!(last.page_granule as u64, expected);
+                    assert_eq!(packets.len() as u64, expected.div_ceil(960));
+                    assert_eq!(
+                        decode_trimmed(&file, rate).len(),
+                        pcm.len(),
+                        "{rate} Hz, {channels} ch, {application:?}, {len} samples"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_clip_keeps_settings_and_discards_the_previous_stream() {
+    let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+    encoder.bitrate_bps = 192_000;
+    encoder.complexity = 6;
+    let mut pcm = vec![0.0; 1919 * 2];
+    pcm[1918 * 2] = 0.75;
+    pcm[1918 * 2 + 1] = -0.5;
+    let mut tags = OpusTags::new();
+    tags.push("TITLE", "Impulse").unwrap();
+    let file = encoder
+        .encode_ogg_with_tags(&pcm, Vec::new(), tags.clone())
+        .unwrap();
+    let reader = OggOpusReader::new_strict(&file[..]).unwrap();
+    assert_eq!(reader.tags(), &tags);
+    encoder
+        .encode(&[0.2; 1920], 960, &mut [0; MAX_PACKET_BYTES])
+        .unwrap();
+    assert_eq!(
+        encoder
+            .encode_ogg_with_tags(&pcm, Vec::new(), tags)
+            .unwrap(),
+        file
+    );
+    assert_eq!(encoder.bitrate_bps, 192_000);
+    assert_eq!(encoder.complexity, 6);
+}
+
+/// Compare both containers against the raw integer encoder including the
+/// second packet that carries the delayed end of the first.
+#[test]
+fn integer_clips_preserve_the_raw_packet_bytes() {
+    use opus_pure::CafOpusReader;
+    use std::io::Cursor;
+
+    let mut encoder = OpusEncoder::new(16_000, 2, Application::Voip).unwrap();
+    let mut pcm = vec![0i16; 320 * 2];
+    pcm[0] = i16::MIN;
+    pcm[311 * 2 + 1] = i16::MAX;
+    let mut packet = vec![0; MAX_PACKET_BYTES];
+    let n = encoder.encode_s16(&pcm, 320, &mut packet).unwrap();
+    let first = packet[..n].to_vec();
+    let n = encoder.encode_s16(&[0; 640], 320, &mut packet).unwrap();
+    let expected = vec![first, packet[..n].to_vec()];
+
+    let ogg = encoder.encode_ogg_s16(&pcm, Vec::new()).unwrap();
+    let mut reader = OggOpusReader::new_strict(&ogg[..]).unwrap();
+    assert_eq!(
+        reader
+            .packets()
+            .map(|p| p.unwrap().data)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(decode_trimmed(&ogg, 16_000).len(), pcm.len());
+    let caf = encoder
+        .encode_caf_s16(&pcm, Cursor::new(Vec::new()))
+        .unwrap()
+        .into_inner();
+    let mut reader = CafOpusReader::new(Cursor::new(caf)).unwrap();
+    assert_eq!(reader.audio_samples_48k(), 960);
+    assert_eq!(
+        reader
+            .packets()
+            .map(|p| p.unwrap().data)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn invalid_pcm_or_settings_write_no_headers() {
+    let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+    let mut bytes = Vec::new();
+    assert!(matches!(
+        encoder.encode_ogg(&[0.; 3], &mut bytes),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        encoder.encode_caf_s16(&[0; 3], std::io::Cursor::new(&mut bytes)),
+        Err(Error::InvalidArgument(_))
+    ));
+    encoder.bitrate_bps = 0;
+    assert!(matches!(
+        encoder.encode_ogg(&[0.; 2], &mut bytes),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn a_failed_final_flush_is_an_encode_error() {
+    use std::io::{self, Write};
+
+    struct FailFlush;
+    impl Write for FailFlush {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+    assert!(matches!(encoder.encode_ogg(&[0.0; 1], FailFlush),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
 }

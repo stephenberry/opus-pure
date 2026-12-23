@@ -14,8 +14,8 @@
 mod common;
 use common::*;
 use opus_pure::{
-    Application, CafOpusReader, CafOpusWriter, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader,
-    OggOpusWriter, OggPacket, OpusEncoder, OpusHead, Trim,
+    Application, CafOpusReader, CafOpusWriter, MAX_PACKET_SAMPLES, OggOpusReader, OggPacket,
+    OpusEncoder, OpusHead, Trim,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -73,17 +73,9 @@ fn allocations_in(f: impl FnOnce()) -> usize {
 
 /// `pcm` encoded at `rate` and `bitrate` into an Ogg Opus stream.
 fn encode(rate: i32, channels: usize, bitrate: i32, pcm: &[f32]) -> Vec<u8> {
-    let frame = (rate / 50) as usize;
     let mut encoder = OpusEncoder::new(rate, channels, Application::Audio).unwrap();
     encoder.bitrate_bps = bitrate;
-    let head = OpusHead::for_encoder(&encoder, rate as u32);
-    let mut w = OggOpusWriter::new(Vec::new(), head).unwrap();
-    let mut packet = vec![0u8; MAX_PACKET_BYTES];
-    for block in pcm.chunks_exact(frame * channels) {
-        let n = encoder.encode(block, frame, &mut packet).unwrap();
-        w.write_packet(&packet[..n]).unwrap();
-    }
-    w.finish().unwrap()
+    encoder.encode_ogg(pcm, Vec::new()).unwrap()
 }
 
 /// An Ogg Opus stream's packets moved into a CAF file, unchanged.
@@ -208,10 +200,12 @@ fn a_looping_playback_allocates_nothing_after_its_first_pass() {
     ];
     for (what, ogg_bytes) in &streams {
         let caf_bytes = to_caf(ogg_bytes);
-        let ogg = Player::new(OggOpusReader::new(Cursor::new(&ogg_bytes[..])).unwrap());
+        let ogg = Player::new(OggOpusReader::new_strict(Cursor::new(&ogg_bytes[..])).unwrap());
+        let channels = ogg.channels;
         let caf = Player::new(CafOpusReader::new(Cursor::new(&caf_bytes[..])).unwrap());
         let first = assert_warm_passes_allocate_nothing(ogg, &format!("{what} ogg"));
         let first_caf = assert_warm_passes_allocate_nothing(caf, &format!("{what} caf"));
+        assert_eq!(first, 48_000 * channels, "{what} changed the loop length");
         assert_eq!(first_caf, first, "{what}: the containers disagree");
     }
 }

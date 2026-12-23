@@ -9,8 +9,8 @@
 mod common;
 use common::*;
 use opus_pure::{
-    Application, CafOpusReader, CafOpusWriter, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader,
-    OggOpusWriter, OpusEncoder, OpusHead, Trim,
+    Application, CafOpusReader, CafOpusWriter, MAX_PACKET_SAMPLES, OggOpusReader, OggOpusWriter,
+    OpusEncoder, OpusHead, Trim,
 };
 use std::io::Cursor;
 
@@ -29,40 +29,13 @@ const CASES: &[(i32, usize, i32)] = &[
     (16_000, 1, 24_000),
 ];
 
-/// The Ogg gapless recipe from `tests/ogg_gapless.rs`, with the writer's type
-/// changed and nothing else.
 fn encode_gapless(rate: i32, channels: usize, bitrate: i32, pcm: &[f32]) -> Vec<u8> {
-    let frame = (rate / 50) as usize;
     let mut encoder = OpusEncoder::new(rate, channels, Application::Audio).unwrap();
     encoder.bitrate_bps = bitrate;
-    let head = OpusHead::for_encoder(&encoder, rate as u32);
-
-    let ticks = 48_000 / rate as usize;
-    let total = pcm.len() / channels;
-    let frames = (total + (head.pre_skip as usize).div_ceil(ticks)).div_ceil(frame);
-    let final_granule = u64::from(head.pre_skip) + (total * ticks) as u64;
-
-    let mut w = CafOpusWriter::new(Cursor::new(Vec::new()), head).unwrap();
-    let mut packet = vec![0u8; MAX_PACKET_BYTES];
-    let per_frame = frame * channels;
-    let mut block = vec![0.0f32; per_frame];
-
-    for i in 0..frames {
-        let start = (i * per_frame).min(pcm.len());
-        let end = (start + per_frame).min(pcm.len());
-        block[..end - start].copy_from_slice(&pcm[start..end]);
-        block[end - start..].fill(0.0);
-
-        let n = encoder.encode(&block, frame, &mut packet).unwrap();
-        if i + 1 == frames {
-            let duration = final_granule - w.granule() as u64;
-            w.write_packet_with_duration(&packet[..n], duration as u32)
-                .unwrap();
-        } else {
-            w.write_packet(&packet[..n]).unwrap();
-        }
-    }
-    w.finish().unwrap().into_inner()
+    encoder
+        .encode_caf(pcm, Cursor::new(Vec::new()))
+        .unwrap()
+        .into_inner()
 }
 
 /// The Ogg decode recipe, with the reader's type changed.
